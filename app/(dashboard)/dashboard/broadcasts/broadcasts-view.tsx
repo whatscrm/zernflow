@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { createClient } from "@/lib/supabase/client";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import {
   SegmentBuilder,
   createEmptyFilter,
@@ -79,6 +80,7 @@ export function BroadcastsView({
   const [showCreate, setShowCreate] = useState(false);
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
+  const [createError, setCreateError] = useState<string | null>(null);
   const [items, setItems] = useState(broadcasts);
   const [segmentFilter, setSegmentFilter] = useState<SegmentFilter>(
     createEmptyFilter()
@@ -89,24 +91,19 @@ export function BroadcastsView({
   async function handleCreate() {
     if (!newName.trim() || creating) return;
     setCreating(true);
+    setCreateError(null);
 
     try {
-      const supabase = createClient();
-      const { data, error } = await supabase
-        .from("broadcasts")
-        .insert({
-          workspace_id: workspaceId,
+      const res = await fetch("/api/v1/broadcasts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
           name: newName.trim(),
-          status: "draft",
-          message_content: {},
-          segment_filter: showSegmentFilter
-            ? (segmentFilter as unknown as Json)
-            : null,
-        })
-        .select()
-        .single();
-
-      if (error) throw error;
+          segmentFilter: showSegmentFilter ? segmentFilter : null,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not create the broadcast");
       if (data) {
         setItems((prev) => [data, ...prev]);
         setNewName("");
@@ -114,7 +111,7 @@ export function BroadcastsView({
         setSelectedId(data.id);
       }
     } catch (err) {
-      console.error("Failed to create broadcast:", err);
+      setCreateError(err instanceof Error ? err.message : "Could not create the broadcast");
     } finally {
       setCreating(false);
     }
@@ -195,6 +192,8 @@ export function BroadcastsView({
               </button>
             </div>
 
+            {createError && <p className="text-sm text-red-600">{createError}</p>}
+
             {/* Targeting section */}
             <div>
               <button
@@ -208,7 +207,7 @@ export function BroadcastsView({
                 )}
               >
                 <Filter className="h-3.5 w-3.5" />
-                Target specific contacts
+                {showSegmentFilter ? "Sending to specific contacts" : "Sending to all subscribed contacts"}
                 <ChevronDown
                   className={cn(
                     "h-3 w-3 transition-transform",
@@ -307,14 +306,6 @@ export function BroadcastsView({
                       </p>
                     </div>
                     <div className="text-center">
-                      <p className="text-lg font-semibold text-blue-600">
-                        {broadcast.delivered}
-                      </p>
-                      <p className="text-[10px] uppercase text-muted-foreground">
-                        Delivered
-                      </p>
-                    </div>
-                    <div className="text-center">
                       <p className="text-lg font-semibold text-red-600">
                         {broadcast.failed}
                       </p>
@@ -348,6 +339,10 @@ function BroadcastDetail({
   const [messageText, setMessageText] = useState(messageContent?.text || "");
   const [sending, setSending] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [planned, setPlanned] = useState("");
+  const [audience, setAudience] = useState<{ recipients: number; unreachable: number } | null>(
+    null
+  );
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
@@ -377,46 +372,84 @@ function BroadcastDetail({
     }
   }
 
-  async function handleSend() {
-    if (!messageText.trim()) {
-      setError("Message cannot be empty");
-      return;
-    }
+  async function post(path: string, body: object) {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "That did not work. Please try again.");
+    return data;
+  }
 
+  async function run(action: () => Promise<void>) {
     setSending(true);
     setError(null);
     setSuccess(null);
-
     try {
-      const res = await fetch(`/api/v1/broadcasts/${broadcast.id}/send`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          messageContent: { text: messageText.trim() },
-        }),
+      await action();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "That did not work. Please try again.");
+    } finally {
+      setSending(false);
+    }
+  }
+
+  /** Counts the audience first, so nobody messages everyone by accident. */
+  const askToSend = () =>
+    run(async () => {
+      const audience = await post("/api/v1/broadcasts/audience", {
+        segmentFilter: broadcast.segment_filter,
       });
-
-      const data = await res.json();
-
-      if (!res.ok) {
-        throw new Error(data.error || "Failed to send broadcast");
+      if (audience.recipients === 0) {
+        throw new Error(
+          audience.unreachable
+            ? `Nobody can be reached now: all ${audience.unreachable} matching contacts last wrote more than 24 hours ago.`
+            : "No subscribed contacts match this audience."
+        );
       }
+      setAudience(audience);
+    });
 
-      setSuccess(`Sending to ${data.totalRecipients} recipients`);
-
-      // Update the broadcast locally
+  const handleSend = () =>
+    run(async () => {
+      const data = await post(`/api/v1/broadcasts/${broadcast.id}/send`, {
+        messageContent: { text: messageText.trim() },
+      });
+      setSuccess(`Sending to ${data.totalRecipients} contacts, about one per second`);
       onUpdate({
         ...broadcast,
         status: "sending",
         total_recipients: data.totalRecipients,
         message_content: { text: messageText.trim() } as unknown as Json,
       });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to send");
-    } finally {
-      setSending(false);
-    }
-  }
+    });
+
+  const handleCancel = () =>
+    run(async () => onUpdate(await post(`/api/v1/broadcasts/${broadcast.id}/cancel`, {})));
+
+  const handleSchedule = () =>
+    run(async () => {
+      const at = new Date(planned);
+      if (Number.isNaN(at.getTime()) || at.getTime() < Date.now()) {
+        throw new Error("Pick a time in the future");
+      }
+      const { data, error: err } = await createClient()
+        .from("broadcasts")
+        .update({
+          message_content: { text: messageText.trim() },
+          scheduled_for: at.toISOString(),
+          status: "scheduled",
+        })
+        .eq("id", broadcast.id)
+        .in("status", ["draft", "scheduled"])
+        .select()
+        .single();
+      if (err) throw new Error(err.message);
+      onUpdate(data);
+      setSuccess(`Planned for ${formatDate(data.scheduled_for)}`);
+    });
 
   return (
     <div className="flex h-full flex-col">
@@ -459,7 +492,7 @@ function BroadcastDetail({
         <div className="mx-auto max-w-2xl space-y-6">
           {/* Stats row for non-draft broadcasts */}
           {broadcast.total_recipients > 0 && (
-            <div className="grid grid-cols-4 gap-4">
+            <div className="grid grid-cols-3 gap-4">
               <div className="rounded-lg border border-border bg-card p-4 text-center">
                 <p className="text-2xl font-bold">{broadcast.total_recipients}</p>
                 <p className="text-xs text-muted-foreground">Recipients</p>
@@ -467,10 +500,6 @@ function BroadcastDetail({
               <div className="rounded-lg border border-border bg-card p-4 text-center">
                 <p className="text-2xl font-bold text-green-600">{broadcast.sent}</p>
                 <p className="text-xs text-muted-foreground">Sent</p>
-              </div>
-              <div className="rounded-lg border border-border bg-card p-4 text-center">
-                <p className="text-2xl font-bold text-blue-600">{broadcast.delivered}</p>
-                <p className="text-xs text-muted-foreground">Delivered</p>
               </div>
               <div className="rounded-lg border border-border bg-card p-4 text-center">
                 <p className="text-2xl font-bold text-red-600">{broadcast.failed}</p>
@@ -492,8 +521,13 @@ function BroadcastDetail({
             />
             {isDraft && (
               <p className="text-xs text-muted-foreground">
-                This message will be sent to all contacts matching your segment
-                filter{broadcast.segment_filter ? "" : " (all subscribed contacts)"}.
+                Goes to{" "}
+                {broadcast.segment_filter
+                  ? "subscribed contacts matching the filter below"
+                  : "all subscribed contacts"}
+                . On Instagram, Facebook and WhatsApp, Meta only allows this within 24 hours of a
+                contact&apos;s last message, so others are left out. {"{{first_name}}"} becomes the
+                contact&apos;s name.
               </p>
             )}
           </div>
@@ -529,7 +563,7 @@ function BroadcastDetail({
           {isDraft && (
             <div className="flex items-center gap-3 pt-2">
               <button
-                onClick={handleSend}
+                onClick={askToSend}
                 disabled={sending || !messageText.trim()}
                 className="inline-flex items-center gap-2 rounded-lg bg-primary px-5 py-2.5 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
               >
@@ -538,7 +572,7 @@ function BroadcastDetail({
                 ) : (
                   <Send className="h-4 w-4" />
                 )}
-                {sending ? "Sending..." : "Send Now"}
+                {sending ? "Working..." : "Send Now"}
               </button>
               <button
                 onClick={handleSave}
@@ -549,6 +583,50 @@ function BroadcastDetail({
               </button>
             </div>
           )}
+          {isDraft && (
+            <div className="flex flex-wrap items-center gap-3">
+              <input
+                type="datetime-local"
+                value={planned}
+                onChange={(e) => setPlanned(e.target.value)}
+                aria-label="Send at"
+                className="rounded-lg border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
+              />
+              <button
+                onClick={handleSchedule}
+                disabled={sending || !planned || !messageText.trim()}
+                className="inline-flex items-center gap-2 rounded-lg border border-input bg-background px-4 py-2 text-sm font-medium text-foreground hover:bg-accent disabled:opacity-50"
+              >
+                <Calendar className="h-4 w-4" />
+                {broadcast.status === "scheduled" ? "Change time" : "Send later"}
+              </button>
+            </div>
+          )}
+          {(broadcast.status === "scheduled" || broadcast.status === "sending") && (
+            <button
+              onClick={handleCancel}
+              disabled={sending}
+              className="inline-flex items-center gap-2 rounded-lg border border-red-200 px-4 py-2 text-sm font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-900/50 dark:text-red-400 dark:hover:bg-red-900/20"
+            >
+              <XCircle className="h-4 w-4" />
+              {broadcast.status === "sending" ? "Stop sending" : "Cancel broadcast"}
+            </button>
+          )}
+          <ConfirmDialog
+            open={!!audience}
+            title="Send this broadcast?"
+            message={`This goes to ${audience?.recipients ?? 0} contacts now.${
+              audience?.unreachable
+                ? ` ${audience.unreachable} more match but can't be reached, because they last wrote more than 24 hours ago or have no open chat.`
+                : ""
+            }`}
+            confirmLabel="Send"
+            onConfirm={() => {
+              setAudience(null);
+              handleSend();
+            }}
+            onCancel={() => setAudience(null)}
+          />
         </div>
       </div>
     </div>

@@ -13,11 +13,23 @@ import {
   TrendingUp,
   Send,
   Eye,
+  ArrowUpRight,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { createClient } from "@/lib/supabase/client";
 import type { Database, Json } from "@/lib/types/database";
 import { PLATFORM_LABELS } from "@/lib/platforms";
+import { MATCH_TYPE_OPTIONS, type MatchType } from "@/lib/keywords";
+import type { TriggerConfig } from "@/lib/flow-engine/trigger-matcher";
+import {
+  formProblem,
+  keywordMatchType,
+  keywordText,
+  replyVariants,
+  toConfig,
+  toForm,
+  type RuleForm,
+} from "./rule-form";
 
 type Channel = Database["public"]["Tables"]["channels"]["Row"];
 type CommentLog = Database["public"]["Tables"]["comment_logs"]["Row"];
@@ -34,14 +46,10 @@ interface TriggerWithFlow {
   flows: { id: string; name: string; status: string } | null;
 }
 
-interface TriggerConfig {
-  keywords: Array<{
-    value: string;
-    matchType?: "exact" | "contains" | "startsWith";
-  }>;
-  postIds?: string[];
-  replyText?: string;
-}
+const configOf = (trigger: TriggerWithFlow) => (trigger.config ?? {}) as TriggerConfig;
+
+const matchTypeLabel = (type: MatchType) =>
+  MATCH_TYPE_OPTIONS.find((o) => o.value === type)?.label ?? type;
 
 export function GrowthView({
   workspaceId,
@@ -50,6 +58,7 @@ export function GrowthView({
   flows,
   stats,
   recentLogs,
+  logPageSize,
 }: {
   workspaceId: string;
   channels: Channel[];
@@ -61,6 +70,7 @@ export function GrowthView({
     dmsSent: number;
   };
   recentLogs: CommentLog[];
+  logPageSize: number;
 }) {
   const [triggers, setTriggers] = useState(initialTriggers);
   const [showCreate, setShowCreate] = useState(false);
@@ -75,17 +85,29 @@ export function GrowthView({
     }
   }, [showCreate, editingId]);
 
-  // New rule form state
-  const [form, setForm] = useState({
+  const emptyForm: RuleForm = {
     channelId: channels[0]?.id || "",
     flowId: flows[0]?.id || "",
     keywords: "",
-    matchType: "contains" as "exact" | "contains" | "startsWith",
+    matchType: "contains",
     replyText: "",
     postIds: "",
-  });
-  const [creating, setCreating] = useState(false);
+  };
+  const [form, setForm] = useState<RuleForm>(emptyForm);
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [logs, setLogs] = useState(recentLogs);
+  const [hasMoreLogs, setHasMoreLogs] = useState(recentLogs.length === logPageSize);
+  const [loadingLogs, setLoadingLogs] = useState(false);
+
+  const editing = triggers.find((t) => t.id === editingId);
+  const problem = formProblem(form, editing && configOf(editing));
+  // The rule being edited may use a flow that is not published right now.
+  const flowOptions =
+    editing?.flows && !flows.some((f) => f.id === editing.flow_id)
+      ? [...flows, { id: editing.flow_id, name: `${editing.flows.name} (not published)` }]
+      : flows;
 
   const conversionRate =
     stats.totalComments > 0
@@ -101,6 +123,7 @@ export function GrowthView({
       .update({ is_active: !trigger.is_active })
       .eq("id", trigger.id);
 
+    setError(error && `The rule could not be changed: ${error.message}`);
     if (!error) {
       setTriggers((prev) =>
         prev.map((t) =>
@@ -121,166 +144,83 @@ export function GrowthView({
       .delete()
       .eq("id", triggerId);
 
+    setError(error && `The rule could not be deleted: ${error.message}`);
     if (!error) {
       setTriggers((prev) => prev.filter((t) => t.id !== triggerId));
     }
     setDeletingId(null);
   }
 
-  async function handleCreate() {
-    if (!form.channelId || !form.flowId || !form.keywords.trim() || creating) {
-      return;
-    }
-
-    setCreating(true);
+  async function handleSave() {
+    if (problem || saving) return;
+    setSaving(true);
+    setError(null);
     const supabase = createClient();
-
-    const keywords = form.keywords
-      .split(",")
-      .map((k) => k.trim())
-      .filter(Boolean)
-      .map((value) => ({ value, matchType: form.matchType }));
-
-    const config: TriggerConfig = {
-      keywords,
-      ...(form.replyText.trim() ? { replyText: form.replyText.trim() } : {}),
-      ...(form.postIds.trim()
-        ? {
-            postIds: form.postIds
-              .split(",")
-              .map((id) => id.trim())
-              .filter(Boolean),
-          }
-        : {}),
+    const values = {
+      flow_id: form.flowId,
+      channel_id: form.channelId || null,
+      config: toConfig(form, editing && configOf(editing)) as unknown as Json,
     };
 
-    try {
-      const { data, error } = await supabase
-        .from("triggers")
-        .insert({
-          flow_id: form.flowId,
-          channel_id: form.channelId,
-          type: "comment_keyword" as const,
-          config: config as unknown as Json,
-          is_active: true,
-          priority: 10,
-        })
-        .select("*, flows(id, name, status)")
-        .single();
+    const { data, error } = await (editing
+      ? supabase.from("triggers").update(values).eq("id", editing.id)
+      : supabase
+          .from("triggers")
+          .insert({
+            ...values,
+            // Marks the rule as ours, so publishing the flow does not remove it.
+            config: { ...(values.config as object), source: "growth" },
+            type: "comment_keyword" as const, is_active: true,
+            priority: 10,
+          })
+    )
+      .select("*, flows(id, name, status)")
+      .single();
 
-      if (error) throw error;
-
-      if (data) {
-        setTriggers((prev) => [
-          data as unknown as TriggerWithFlow,
-          ...prev,
-        ]);
-        setShowCreate(false);
-        setForm({
-          channelId: channels[0]?.id || "",
-          flowId: flows[0]?.id || "",
-          keywords: "",
-          matchType: "contains",
-          replyText: "",
-          postIds: "",
-        });
-      }
-    } catch (err) {
-      console.error("Failed to create comment rule:", err);
-    } finally {
-      setCreating(false);
+    setSaving(false);
+    if (error) {
+      setError(`The rule could not be saved: ${error.message}`);
+      return;
     }
+    const saved = data as unknown as TriggerWithFlow;
+    setTriggers((prev) =>
+      editing ? prev.map((t) => (t.id === saved.id ? saved : t)) : [saved, ...prev]
+    );
+    closeForm();
   }
 
   function handleStartEdit(trigger: TriggerWithFlow) {
-    const config = trigger.config as unknown as TriggerConfig;
     setEditingId(trigger.id);
     setShowCreate(false);
-    setForm({
-      channelId: trigger.channel_id || channels[0]?.id || "",
-      flowId: trigger.flow_id,
-      keywords: (config.keywords || []).map((k) => k.value).join(", "),
-      matchType: config.keywords?.[0]?.matchType || "contains",
-      replyText: config.replyText || "",
-      postIds: (config.postIds || []).join(", "),
-    });
+    setError(null);
+    setForm(toForm(trigger));
   }
 
-  async function handleSaveEdit() {
-    if (!editingId || !form.channelId || !form.flowId || !form.keywords.trim() || saving) {
-      return;
-    }
-
-    setSaving(true);
-    const supabase = createClient();
-
-    const keywords = form.keywords
-      .split(",")
-      .map((k) => k.trim())
-      .filter(Boolean)
-      .map((value) => ({ value, matchType: form.matchType }));
-
-    const config: TriggerConfig = {
-      keywords,
-      ...(form.replyText.trim() ? { replyText: form.replyText.trim() } : {}),
-      ...(form.postIds.trim()
-        ? {
-            postIds: form.postIds
-              .split(",")
-              .map((id) => id.trim())
-              .filter(Boolean),
-          }
-        : {}),
-    };
-
-    try {
-      const { data, error } = await supabase
-        .from("triggers")
-        .update({
-          flow_id: form.flowId,
-          channel_id: form.channelId,
-          config: config as unknown as Json,
-        })
-        .eq("id", editingId)
-        .select("*, flows(id, name, status)")
-        .single();
-
-      if (error) throw error;
-
-      if (data) {
-        setTriggers((prev) =>
-          prev.map((t) =>
-            t.id === editingId ? (data as unknown as TriggerWithFlow) : t
-          )
-        );
-        setEditingId(null);
-        setForm({
-          channelId: channels[0]?.id || "",
-          flowId: flows[0]?.id || "",
-          keywords: "",
-          matchType: "contains",
-          replyText: "",
-          postIds: "",
-        });
-      }
-    } catch (err) {
-      console.error("Failed to update comment rule:", err);
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  function handleCancelForm() {
+  function closeForm() {
     setShowCreate(false);
     setEditingId(null);
-    setForm({
-      channelId: channels[0]?.id || "",
-      flowId: flows[0]?.id || "",
-      keywords: "",
-      matchType: "contains",
-      replyText: "",
-      postIds: "",
-    });
+    setError(null);
+    setForm(emptyForm);
+  }
+
+  async function handleLoadMoreLogs() {
+    setLoadingLogs(true);
+    const { data, error } = await createClient()
+      .from("comment_logs")
+      .select("*")
+      .eq("workspace_id", workspaceId)
+      .order("created_at", { ascending: false })
+      .order("id")
+      .range(logs.length, logs.length + logPageSize - 1);
+    setLoadingLogs(false);
+    if (error) {
+      setError(`More activity could not be loaded: ${error.message}`);
+      return;
+    }
+    // Comments that came in meanwhile shift the pages, so skip rows already shown.
+    const shown = new Set(logs.map((l) => l.id));
+    setLogs([...logs, ...data.filter((l) => !shown.has(l.id))]);
+    setHasMoreLogs(data.length === logPageSize);
   }
 
   return (
@@ -297,7 +237,7 @@ export function GrowthView({
             </p>
           </div>
           <button
-            onClick={() => { setEditingId(null); setShowCreate(true); }}
+            onClick={() => { closeForm(); setShowCreate(true); }}
             disabled={channels.length === 0 || flows.length === 0}
             className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
           >
@@ -308,6 +248,12 @@ export function GrowthView({
       </div>
 
       <div className="flex-1 overflow-auto p-8">
+        {error && (
+          <p className="mb-4 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-2 text-sm text-destructive">
+            {error}
+          </p>
+        )}
+
         {/* Stats cards */}
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <StatCard
@@ -344,7 +290,7 @@ export function GrowthView({
                 {editingId ? "Edit Comment-to-DM Rule" : "Create Comment-to-DM Rule"}
               </h2>
               <button
-                onClick={handleCancelForm}
+                onClick={closeForm}
                 className="rounded-md p-1 text-muted-foreground/60 hover:bg-muted"
               >
                 <X className="h-4 w-4" />
@@ -364,6 +310,10 @@ export function GrowthView({
                   }
                   className="mt-1.5 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
                 >
+                  <option value="">All channels</option>
+                  {editing?.channel_id && !channels.some((c) => c.id === editing.channel_id) && (
+                    <option value={editing.channel_id}>Disconnected channel</option>
+                  )}
                   {channels.map((ch) => (
                     <option key={ch.id} value={ch.id}>
                       {ch.display_name || ch.username || ch.late_account_id} (
@@ -385,7 +335,7 @@ export function GrowthView({
                   }
                   className="mt-1.5 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
                 >
-                  {flows.map((flow) => (
+                  {flowOptions.map((flow) => (
                     <option key={flow.id} value={flow.id}>
                       {flow.name}
                     </option>
@@ -419,37 +369,37 @@ export function GrowthView({
                   onChange={(e) =>
                     setForm((f) => ({
                       ...f,
-                      matchType: e.target.value as
-                        | "exact"
-                        | "contains"
-                        | "startsWith",
+                      matchType: e.target.value as MatchType,
                     }))
                   }
                   className="mt-1.5 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
                 >
-                  <option value="contains">Contains</option>
-                  <option value="exact">Exact match</option>
-                  <option value="startsWith">Starts with</option>
+                  {MATCH_TYPE_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
                 </select>
               </div>
 
               {/* Public reply text (optional) */}
               <div className="sm:col-span-2">
                 <label className="text-xs font-medium text-muted-foreground">
-                  Public Reply (optional)
+                  Public replies (optional, one per line)
                 </label>
-                <input
-                  type="text"
+                <textarea
+                  rows={3}
                   value={form.replyText}
                   onChange={(e) =>
                     setForm((f) => ({ ...f, replyText: e.target.value }))
                   }
-                  placeholder="Check your DMs! We just sent you more info."
+                  placeholder={"Check your DMs! We just sent you more info.\nSent! Have a look at your messages."}
                   className="mt-1.5 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus:ring-2 focus:ring-primary"
                 />
                 <p className="mt-1 text-[11px] text-muted-foreground/60">
-                  If set, this will be posted as a public reply to the matching
-                  comment before sending the DM.
+                  Posted under the comment once the DM is sent. With several lines, one is
+                  picked at random each time, so your post isn&apos;t full of identical replies.
+                  You can use {"{{commenter_name}}"} and {"{{username}}"}.
                 </p>
               </div>
 
@@ -468,40 +418,27 @@ export function GrowthView({
                   className="mt-1.5 w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus:ring-2 focus:ring-primary"
                 />
                 <p className="mt-1 text-[11px] text-muted-foreground/60">
-                  Limit this rule to specific Zernio post IDs. If empty, all posts
-                  on this channel are monitored.
+                  Limit this rule to certain posts. If empty, comments on all posts
+                  count.
                 </p>
               </div>
             </div>
 
             <div className="mt-4 flex justify-end gap-2">
               <button
-                onClick={handleCancelForm}
+                onClick={closeForm}
                 className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground hover:bg-muted"
               >
                 Cancel
               </button>
-              {editingId ? (
-                <button
-                  onClick={handleSaveEdit}
-                  disabled={
-                    !form.keywords.trim() || !form.channelId || !form.flowId || saving
-                  }
-                  className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
-                >
-                  {saving ? "Saving..." : "Save Changes"}
-                </button>
-              ) : (
-                <button
-                  onClick={handleCreate}
-                  disabled={
-                    !form.keywords.trim() || !form.channelId || !form.flowId || creating
-                  }
-                  className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
-                >
-                  {creating ? "Creating..." : "Create Rule"}
-                </button>
-              )}
+              <button
+                onClick={handleSave}
+                disabled={!!problem || saving}
+                title={problem ?? undefined}
+                className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+              >
+                {saving ? "Saving..." : editing ? "Save Changes" : "Create Rule"}
+              </button>
             </div>
           </div>
         )}
@@ -548,7 +485,7 @@ export function GrowthView({
         {triggers.length > 0 && (
           <div className="mt-8">
             <h2 className="text-lg font-semibold text-foreground">
-              Active Comment Rules
+              Comment Rules
             </h2>
             <p className="mt-1 text-sm text-muted-foreground">
               When a comment matches a keyword, the linked flow sends a DM to
@@ -557,7 +494,9 @@ export function GrowthView({
 
             <div className="mt-4 space-y-3">
               {triggers.map((trigger) => {
-                const config = trigger.config as unknown as TriggerConfig;
+                const config = configOf(trigger);
+                const replies = replyVariants(config.replyText);
+                const live = trigger.flows?.status === "published";
                 const channel = channels.find(
                   (c) => c.id === trigger.channel_id
                 );
@@ -601,6 +540,12 @@ export function GrowthView({
                             </span>
                           )}
 
+                          {trigger.is_active && !live && (
+                            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-900/30 dark:text-amber-400">
+                              Flow not published
+                            </span>
+                          )}
+
                           {!trigger.channel_id && (
                             <span className="text-xs text-muted-foreground">
                               All channels
@@ -613,13 +558,18 @@ export function GrowthView({
                           {config.keywords?.map((kw, i) => (
                             <span
                               key={i}
-                              className="inline-flex items-center rounded-md bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-700"
+                              title={matchTypeLabel(keywordMatchType(kw, config))}
+                              className="inline-flex items-center rounded-md bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-700 dark:bg-blue-900/30 dark:text-blue-400"
                             >
-                              {kw.matchType === "exact" && "= "}
-                              {kw.matchType === "startsWith" && "^ "}
-                              {kw.value}
+                              {keywordMatchType(kw, config) === "exact" && "= "}
+                              {keywordMatchType(kw, config) === "startsWith" && "^ "}
+                              {keywordMatchType(kw, config) === "anywhere" && "~ "}
+                              {keywordText(kw)}
                             </span>
                           ))}
+                          {config.anyComment && (
+                            <span className="text-xs text-muted-foreground">Any comment</span>
+                          )}
                         </div>
 
                         {/* Flow name */}
@@ -631,9 +581,10 @@ export function GrowthView({
                         </p>
 
                         {/* Reply text preview */}
-                        {config.replyText && (
+                        {replies.length > 0 && (
                           <p className="mt-1 text-xs text-muted-foreground/60">
-                            Public reply: &ldquo;{config.replyText}&rdquo;
+                            Public reply: &ldquo;{replies[0]}&rdquo;
+                            {replies.length > 1 && ` and ${replies.length - 1} more`}
                           </p>
                         )}
 
@@ -646,7 +597,16 @@ export function GrowthView({
                         ) : null}
                       </div>
 
-                      {/* Actions */}
+                      {/* Actions. Publishing rewrites a flow's own trigger, so that one is edited there. */}
+                      {config.nodeId ? (
+                        <Link
+                          href={`/dashboard/flows/${trigger.flow_id}`}
+                          className="ml-4 inline-flex shrink-0 items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground"
+                        >
+                          Edit in the flow
+                          <ArrowUpRight className="h-3.5 w-3.5" />
+                        </Link>
+                      ) : (
                       <div className="ml-4 flex items-center gap-1">
                         <button
                           onClick={() => handleStartEdit(trigger)}
@@ -683,6 +643,7 @@ export function GrowthView({
                           <Trash2 className="h-4 w-4" />
                         </button>
                       </div>
+                      )}
                     </div>
                   </div>
                 );
@@ -692,7 +653,7 @@ export function GrowthView({
         )}
 
         {/* Recent activity log */}
-        {recentLogs.length > 0 && (
+        {logs.length > 0 && (
           <div className="mt-8">
             <h2 className="text-lg font-semibold text-foreground">
               Recent Activity
@@ -723,7 +684,7 @@ export function GrowthView({
                   </tr>
                 </thead>
                 <tbody>
-                  {recentLogs.map((log) => (
+                  {logs.map((log) => (
                     <tr
                       key={log.id}
                       className="border-b border-border last:border-0"
@@ -738,8 +699,11 @@ export function GrowthView({
                           </p>
                         )}
                       </td>
-                      <td className="max-w-xs truncate px-4 py-3 text-sm text-foreground">
-                        {log.comment_text}
+                      <td className="max-w-xs px-4 py-3 text-sm text-foreground">
+                        <p className="truncate">{log.comment_text}</p>
+                        {log.error && (
+                          <p className="mt-0.5 text-xs text-red-600 dark:text-red-400">{log.error}</p>
+                        )}
                       </td>
                       <td className="px-4 py-3">
                         {log.matched_trigger_id ? (
@@ -758,11 +722,8 @@ export function GrowthView({
                             Sent
                           </span>
                         ) : log.error ? (
-                          <span
-                            className="inline-flex rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-medium text-red-700"
-                            title={log.error}
-                          >
-                            Error
+                          <span className="inline-flex rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-medium text-red-700">
+                            Not sent
                           </span>
                         ) : (
                           <span className="text-xs text-muted-foreground/60">
@@ -778,6 +739,15 @@ export function GrowthView({
                 </tbody>
               </table>
             </div>
+            {hasMoreLogs && (
+              <button
+                onClick={handleLoadMoreLogs}
+                disabled={loadingLogs}
+                className="mt-4 rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground hover:bg-muted disabled:opacity-50"
+              >
+                {loadingLogs ? "Loading..." : "Load more"}
+              </button>
+            )}
           </div>
         )}
       </div>

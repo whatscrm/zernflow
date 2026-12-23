@@ -1,43 +1,17 @@
 "use client";
 
-import { useCallback, useRef } from "react";
-import { Plus, X, GripVertical, Image, Type, MousePointer, MessageCircle, LayoutGrid } from "lucide-react";
+
+import { Plus, X, GripVertical, Image as ImageIcon, Type, MousePointer, MessageCircle, LayoutGrid } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { listOptions, newOptionId } from "@/lib/flow-engine/graph";
+import type { MessageButton, MessageItem } from "@/lib/flow-engine/types";
+import { VariableTextarea } from "./fields";
 
-interface QuickReply {
-  title: string;
-  payload: string;
-}
-
-interface Button {
-  title: string;
-  type: "postback" | "url";
-  payload?: string;
-  url?: string;
-}
-
-interface CarouselElement {
-  imageUrl?: string;
-  title: string;
-  subtitle?: string;
-  buttons?: Button[];
-}
-
-interface Carousel {
-  elements: CarouselElement[];
-}
-
-interface Message {
-  text?: string;
-  imageUrl?: string;
-  // Media attachment. mediaType + mediaUrl supersede the legacy image-only imageUrl
-  // and let a message send an image, video, or audio file.
-  mediaUrl?: string;
-  mediaType?: "image" | "video" | "audio";
-  quickReplies?: QuickReply[];
-  buttons?: Button[];
-  carousel?: Carousel;
-}
+type Message = MessageItem;
+type Button = MessageButton;
+type QuickReply = NonNullable<MessageItem["quickReplies"]>[number];
+type Carousel = NonNullable<MessageItem["carousel"]>;
+type CarouselElement = Carousel["elements"][number];
 
 interface SendMessagePanelData {
   messages?: Message[];
@@ -50,58 +24,23 @@ interface SendMessagePanelProps {
   availableVariables?: string[];
 }
 
-function VariablePicker({
-  variables,
-  onInsert,
-}: {
-  variables: string[];
-  onInsert: (variable: string) => void;
-}) {
-  return (
-    <div className="mt-1.5">
-      <p className="text-[11px] text-muted-foreground/60">
-        Click to insert a variable. Dot paths like {"{{myvar.data.name}}"} read
-        fields from JSON responses.
-      </p>
-      <div className="mt-1 flex flex-wrap gap-1.5">
-        {variables.map((variable) => (
-          <button
-            key={variable}
-            type="button"
-            onClick={() => onInsert(variable)}
-            className="rounded px-1.5 py-0.5 font-mono text-[11px] font-medium text-blue-500 hover:bg-blue-50"
-          >
-            {`{{${variable}}}`}
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-}
-
 export function SendMessagePanel({ data: rawData, onChange, availableVariables }: SendMessagePanelProps) {
   const data = rawData as SendMessagePanelData;
   const messages = data.messages || [];
 
-  const updateMessage = useCallback(
-    (index: number, updated: Message) => {
+  const updateMessage = (index: number, updated: Message) => {
       const msgs = [...messages];
       msgs[index] = updated;
       onChange({ ...data, messages: msgs });
-    },
-    [data, messages, onChange]
-  );
+    };
 
-  const addMessage = useCallback(() => {
+  const addMessage = () => {
     onChange({ ...data, messages: [...messages, { text: "" }] });
-  }, [data, messages, onChange]);
+  };
 
-  const removeMessage = useCallback(
-    (index: number) => {
+  const removeMessage = (index: number) => {
       onChange({ ...data, messages: messages.filter((_, i) => i !== index) });
-    },
-    [data, messages, onChange]
-  );
+    };
 
   return (
     <div className="space-y-4">
@@ -132,6 +71,13 @@ export function SendMessagePanel({ data: rawData, onChange, availableVariables }
         </p>
       )}
 
+      {messages.some((m) => listOptions([m]).some((o) => !o.isLink)) && (
+        <p className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-xs text-blue-800 dark:border-blue-900 dark:bg-blue-950 dark:text-blue-200">
+          On the canvas, drag from a button to the step it should lead to. The flow then waits for
+          the answer; the bottom connection handles any other reply.
+        </p>
+      )}
+
       {/* Platform hints */}
       <div className="rounded-lg border border-border bg-muted p-3">
         <p className="text-xs font-medium text-muted-foreground">Platform notes</p>
@@ -139,6 +85,7 @@ export function SendMessagePanel({ data: rawData, onChange, availableVariables }
           <li>Facebook/Instagram/WhatsApp: Max 3 buttons per message</li>
           <li>Telegram: Buttons appear as inline keyboards</li>
           <li>Quick replies disappear after user responds</li>
+          <li>Keep button and quick reply labels under 20 characters</li>
           <li>Carousels: Native on Facebook/Instagram, text fallback elsewhere</li>
           <li>
             WhatsApp: Meta only accepts free-form messages within 24h of the
@@ -166,29 +113,8 @@ function MessageEditor({
   availableVariables?: string[];
 }) {
   const isCarouselMode = !!message.carousel;
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  const insertVariable = useCallback(
-    (variable: string) => {
-      const token = `{{${variable}}}`;
-      const textarea = textareaRef.current;
-      const text = message.text || "";
-      const caret = textarea?.selectionStart ?? text.length;
-      onChange({
-        ...message,
-        text: text.slice(0, caret) + token + text.slice(caret),
-      });
-      // Restore focus and place the caret after the inserted token
-      requestAnimationFrame(() => {
-        if (!textarea) return;
-        textarea.focus();
-        textarea.setSelectionRange(caret + token.length, caret + token.length);
-      });
-    },
-    [message, onChange]
-  );
-
-  const toggleMode = useCallback(() => {
+  const toggleMode = () => {
     if (isCarouselMode) {
       // Switch to text mode: remove carousel
       const { carousel: _, ...rest } = message;
@@ -201,53 +127,41 @@ function MessageEditor({
         },
       });
     }
-  }, [isCarouselMode, message, onChange]);
+  };
 
   // Quick replies
-  const addQuickReply = useCallback(() => {
+  const addQuickReply = () => {
     const replies = message.quickReplies || [];
-    onChange({ ...message, quickReplies: [...replies, { title: "", payload: "" }] });
-  }, [message, onChange]);
+    onChange({ ...message, quickReplies: [...replies, { id: newOptionId(), title: "", payload: "" }] });
+  };
 
-  const updateQuickReply = useCallback(
-    (i: number, updated: QuickReply) => {
+  const updateQuickReply = (i: number, updated: QuickReply) => {
       const replies = [...(message.quickReplies || [])];
       replies[i] = updated;
       onChange({ ...message, quickReplies: replies });
-    },
-    [message, onChange]
-  );
+    };
 
-  const removeQuickReply = useCallback(
-    (i: number) => {
+  const removeQuickReply = (i: number) => {
       const replies = (message.quickReplies || []).filter((_, idx) => idx !== i);
       onChange({ ...message, quickReplies: replies.length > 0 ? replies : undefined });
-    },
-    [message, onChange]
-  );
+    };
 
   // Buttons
-  const addButton = useCallback(() => {
+  const addButton = () => {
     const buttons = message.buttons || [];
-    onChange({ ...message, buttons: [...buttons, { title: "", type: "postback", payload: "" }] });
-  }, [message, onChange]);
+    onChange({ ...message, buttons: [...buttons, { id: newOptionId(), title: "", type: "postback", payload: "" }] });
+  };
 
-  const updateButton = useCallback(
-    (i: number, updated: Button) => {
+  const updateButton = (i: number, updated: Button) => {
       const buttons = [...(message.buttons || [])];
       buttons[i] = updated;
       onChange({ ...message, buttons });
-    },
-    [message, onChange]
-  );
+    };
 
-  const removeButton = useCallback(
-    (i: number) => {
+  const removeButton = (i: number) => {
       const buttons = (message.buttons || []).filter((_, idx) => idx !== i);
       onChange({ ...message, buttons: buttons.length > 0 ? buttons : undefined });
-    },
-    [message, onChange]
-  );
+    };
 
   return (
     <div className="rounded-lg border border-border bg-card">
@@ -314,30 +228,18 @@ function MessageEditor({
                 <Type className="h-3 w-3 text-muted-foreground/60" />
                 <label className="text-xs font-medium text-muted-foreground">Text</label>
               </div>
-              <textarea
-                ref={textareaRef}
+              <VariableTextarea
                 value={message.text || ""}
-                onChange={(e) => onChange({ ...message, text: e.target.value })}
-                placeholder="Type your message... Insert variables below"
-                rows={3}
-                className="w-full resize-none rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                onChange={(text) => onChange({ ...message, text })}
+                variables={availableVariables}
+                placeholder="Type your message..."
               />
-              {availableVariables && availableVariables.length > 0 ? (
-                <VariablePicker
-                  variables={availableVariables}
-                  onInsert={insertVariable}
-                />
-              ) : (
-                <p className="text-[11px] text-muted-foreground/60">
-                  Use {"{{variable}}"} for dynamic content
-                </p>
-              )}
             </div>
 
             {/* Media (image / video / audio) */}
             <div>
               <div className="mb-1.5 flex items-center gap-1.5">
-                <Image className="h-3 w-3 text-muted-foreground/60" />
+                <ImageIcon className="h-3 w-3 text-muted-foreground/60" />
                 <label className="text-xs font-medium text-muted-foreground">Media URL</label>
               </div>
               <div className="flex gap-2">
@@ -356,7 +258,7 @@ function MessageEditor({
                   <option value="audio">Audio</option>
                 </select>
                 <input
-                  type="url"
+                  type="text"
                   value={message.mediaUrl ?? message.imageUrl ?? ""}
                   onChange={(e) =>
                     onChange({
@@ -395,20 +297,20 @@ function MessageEditor({
                 </button>
               </div>
               {(message.quickReplies || []).map((qr, i) => (
-                <div key={i} className="mb-2 flex items-center gap-2">
+                <div key={qr.id ?? i} className="mb-2 flex items-center gap-2">
                   <input
                     type="text"
                     value={qr.title}
                     onChange={(e) => updateQuickReply(i, { ...qr, title: e.target.value })}
                     placeholder="Label"
-                    className="flex-1 rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                    className="min-w-0 flex-1 rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                   />
                   <input
                     type="text"
                     value={qr.payload}
                     onChange={(e) => updateQuickReply(i, { ...qr, payload: e.target.value })}
-                    placeholder="Payload"
-                    className="flex-1 rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                    placeholder="Payload (optional)"
+                    className="min-w-0 flex-1 rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                   />
                   <button
                     type="button"
@@ -441,7 +343,7 @@ function MessageEditor({
               </div>
               {(message.buttons || []).map((btn, i) => (
                 <div
-                  key={i}
+                  key={btn.id ?? i}
                   className="mb-2 rounded-lg border border-border bg-muted p-2.5"
                 >
                   <div className="mb-2 flex items-center gap-2">
@@ -450,7 +352,7 @@ function MessageEditor({
                       value={btn.title}
                       onChange={(e) => updateButton(i, { ...btn, title: e.target.value })}
                       placeholder="Button label"
-                      className="flex-1 rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      className="min-w-0 flex-1 rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                     />
                     <button
                       type="button"
@@ -474,24 +376,24 @@ function MessageEditor({
                       }}
                       className="rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                     >
-                      <option value="postback">Postback</option>
-                      <option value="url">URL</option>
+                      <option value="postback">Reply</option>
+                      <option value="url">Open link</option>
                     </select>
                     {btn.type === "postback" ? (
                       <input
                         type="text"
                         value={btn.payload || ""}
                         onChange={(e) => updateButton(i, { ...btn, payload: e.target.value })}
-                        placeholder="Payload value"
-                        className="flex-1 rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                        placeholder="Payload (optional)"
+                        className="min-w-0 flex-1 rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                       />
                     ) : (
                       <input
-                        type="url"
+                        type="text"
                         value={btn.url || ""}
                         onChange={(e) => updateButton(i, { ...btn, url: e.target.value })}
                         placeholder="https://..."
-                        className="flex-1 rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                        className="min-w-0 flex-1 rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                       />
                     )}
                   </div>
@@ -514,27 +416,21 @@ function CarouselEditor({
 }) {
   const elements = carousel.elements || [];
 
-  const addCard = useCallback(() => {
+  const addCard = () => {
     onChange({
       elements: [...elements, { title: "", subtitle: "", imageUrl: "" }],
     });
-  }, [elements, onChange]);
+  };
 
-  const updateCard = useCallback(
-    (i: number, updated: CarouselElement) => {
+  const updateCard = (i: number, updated: CarouselElement) => {
       const els = [...elements];
       els[i] = updated;
       onChange({ elements: els });
-    },
-    [elements, onChange]
-  );
+    };
 
-  const removeCard = useCallback(
-    (i: number) => {
+  const removeCard = (i: number) => {
       onChange({ elements: elements.filter((_, idx) => idx !== i) });
-    },
-    [elements, onChange]
-  );
+    };
 
   return (
     <div className="space-y-3">
@@ -590,30 +486,24 @@ function CarouselCardEditor({
 }) {
   const buttons = element.buttons || [];
 
-  const addButton = useCallback(() => {
+  const addButton = () => {
     if (buttons.length >= 3) return;
     onChange({
       ...element,
-      buttons: [...buttons, { title: "", type: "postback", payload: "" }],
+      buttons: [...buttons, { id: newOptionId(), title: "", type: "postback", payload: "" }],
     });
-  }, [element, buttons, onChange]);
+  };
 
-  const updateButton = useCallback(
-    (i: number, updated: Button) => {
+  const updateButton = (i: number, updated: Button) => {
       const btns = [...buttons];
       btns[i] = updated;
       onChange({ ...element, buttons: btns });
-    },
-    [element, buttons, onChange]
-  );
+    };
 
-  const removeButton = useCallback(
-    (i: number) => {
+  const removeButton = (i: number) => {
       const btns = buttons.filter((_, idx) => idx !== i);
       onChange({ ...element, buttons: btns.length > 0 ? btns : undefined });
-    },
-    [element, buttons, onChange]
-  );
+    };
 
   return (
     <div className="rounded-lg border border-border bg-muted p-2.5">
@@ -637,11 +527,11 @@ function CarouselCardEditor({
         {/* Image URL */}
         <div>
           <div className="mb-1 flex items-center gap-1">
-            <Image className="h-2.5 w-2.5 text-muted-foreground/60" />
+            <ImageIcon className="h-2.5 w-2.5 text-muted-foreground/60" />
             <label className="text-[11px] font-medium text-muted-foreground">Image URL</label>
           </div>
           <input
-            type="url"
+            type="text"
             value={element.imageUrl || ""}
             onChange={(e) =>
               onChange({ ...element, imageUrl: e.target.value || undefined })
@@ -704,7 +594,7 @@ function CarouselCardEditor({
           </div>
           {buttons.map((btn, i) => (
             <div
-              key={i}
+              key={btn.id ?? i}
               className="mb-1.5 rounded border border-border bg-card p-2"
             >
               <div className="mb-1.5 flex items-center gap-1.5">
@@ -715,7 +605,7 @@ function CarouselCardEditor({
                     updateButton(i, { ...btn, title: e.target.value })
                   }
                   placeholder="Button label"
-                  className="flex-1 rounded border border-border bg-card px-2 py-1 text-[11px] text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                  className="min-w-0 flex-1 rounded border border-border bg-card px-2 py-1 text-[11px] text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                 />
                 <button
                   type="button"
@@ -740,8 +630,8 @@ function CarouselCardEditor({
                   }}
                   className="rounded border border-border bg-card px-1.5 py-1 text-[11px] text-foreground focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                 >
-                  <option value="postback">Postback</option>
-                  <option value="url">URL</option>
+                  <option value="postback">Reply</option>
+                  <option value="url">Open link</option>
                 </select>
                 {btn.type === "postback" ? (
                   <input
@@ -750,18 +640,18 @@ function CarouselCardEditor({
                     onChange={(e) =>
                       updateButton(i, { ...btn, payload: e.target.value })
                     }
-                    placeholder="Payload value"
-                    className="flex-1 rounded border border-border bg-card px-2 py-1 text-[11px] text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                    placeholder="Payload (optional)"
+                    className="min-w-0 flex-1 rounded border border-border bg-card px-2 py-1 text-[11px] text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                   />
                 ) : (
                   <input
-                    type="url"
+                    type="text"
                     value={btn.url || ""}
                     onChange={(e) =>
                       updateButton(i, { ...btn, url: e.target.value })
                     }
                     placeholder="https://..."
-                    className="flex-1 rounded border border-border bg-card px-2 py-1 text-[11px] text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                    className="min-w-0 flex-1 rounded border border-border bg-card px-2 py-1 text-[11px] text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                   />
                 )}
               </div>

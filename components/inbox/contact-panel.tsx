@@ -56,6 +56,7 @@ export function ContactPanel({
 
   useEffect(() => {
     if (!contactId) return;
+    let stale = false;
 
     async function loadContact() {
       setLoading(true);
@@ -77,6 +78,8 @@ export function ContactPanel({
           .eq("contact_id", contactId!),
       ]);
 
+      if (stale) return; // Another contact was opened meanwhile
+
       if (contactRes.data) {
         const tags = (tagsRes.data ?? [])
           .map((ct) => ct.tags)
@@ -89,10 +92,12 @@ export function ContactPanel({
           }))
           .filter((cf) => cf.definition);
 
-        const channels = (channelsRes.data ?? []).map((cc) => ({
-          platform: (cc.channels as unknown as { platform: Platform }).platform,
-          platform_username: cc.platform_username,
-        }));
+        const channels = (channelsRes.data ?? []).flatMap((cc) => {
+          const channel = cc.channels as unknown as { platform: Platform } | null;
+          return channel
+            ? [{ platform: channel.platform, platform_username: cc.platform_username }]
+            : [];
+        });
 
         setDetails({
           contact: contactRes.data,
@@ -106,6 +111,9 @@ export function ContactPanel({
     }
 
     loadContact();
+    return () => {
+      stale = true;
+    };
   }, [contactId, workspaceId]);
 
   if (!contactId) return null;

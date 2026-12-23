@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { X, RotateCcw, Loader2, History } from "lucide-react";
+import type { Viewport } from "@xyflow/react";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 
 interface Version {
@@ -12,22 +13,31 @@ interface Version {
   created_at: string;
 }
 
+export interface RestoredDraft {
+  nodes: unknown;
+  edges: unknown;
+  viewport?: Viewport | null;
+}
+
 interface VersionHistoryPanelProps {
   flowId: string;
   currentVersion: number;
+  isLive: boolean;
   onClose: () => void;
-  onRestore: () => void;
+  onRestore: (draft: RestoredDraft) => void;
 }
 
 export function VersionHistoryPanel({
   flowId,
   currentVersion,
+  isLive,
   onClose,
   onRestore,
 }: VersionHistoryPanelProps) {
   const [versions, setVersions] = useState<Version[]>([]);
   const [loading, setLoading] = useState(true);
   const [restoring, setRestoring] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [confirmRestore, setConfirmRestore] = useState<string | null>(null);
 
   useEffect(() => {
@@ -37,24 +47,34 @@ export function VersionHistoryPanel({
         if (res.ok) {
           const data = await res.json();
           setVersions(data);
+        } else {
+          setError("Could not load the versions");
         }
+      } catch {
+        setError("Could not load the versions");
       } finally {
         setLoading(false);
       }
     }
     load();
-  }, [flowId]);
+  }, [flowId, currentVersion]);
 
   async function handleRestore(versionId: string) {
     setRestoring(versionId);
+    setError(null);
     try {
       const res = await fetch(
         `/api/v1/flows/${flowId}/versions/${versionId}/restore`,
         { method: "POST" }
       );
       if (res.ok) {
-        onRestore();
+        onRestore(await res.json());
+      } else {
+        const body = await res.json().catch(() => null);
+        setError(body?.error || "Could not restore this version");
       }
+    } catch {
+      setError("Could not restore this version");
     } finally {
       setRestoring(null);
     }
@@ -85,6 +105,7 @@ export function VersionHistoryPanel({
       </div>
 
       <div className="p-4">
+        {error && <p className="mb-3 text-xs font-medium text-destructive">{error}</p>}
         {loading ? (
           <div className="flex items-center justify-center py-8">
             <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
@@ -111,12 +132,11 @@ export function VersionHistoryPanel({
                     <span className="text-sm font-medium">v{v.version}</span>
                     {v.version === currentVersion && (
                       <span className="rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800">
-                        current
+                        {isLive ? "live" : "latest"}
                       </span>
                     )}
                   </div>
-                  {v.version !== currentVersion && (
-                    <button
+                                      <button
                       onClick={() => setConfirmRestore(v.id)}
                       disabled={restoring === v.id}
                       className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50"
@@ -128,7 +148,6 @@ export function VersionHistoryPanel({
                       )}
                       Restore
                     </button>
-                  )}
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">
                   {v.name}
@@ -144,7 +163,7 @@ export function VersionHistoryPanel({
       <ConfirmDialog
         open={!!confirmRestore}
         title="Restore version"
-        message="The current draft will be replaced with this version's nodes and edges."
+        message="The current draft, including unsaved changes, is replaced with this version. What is live stays the same until you publish."
         confirmLabel="Restore"
         onConfirm={() => {
           if (confirmRestore) handleRestore(confirmRestore);

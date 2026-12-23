@@ -38,24 +38,19 @@ export default async function SequencesPage() {
     .eq("workspace_id", workspace.id)
     .order("updated_at", { ascending: false });
 
-  // Get enrollment counts per sequence
-  const sequenceIds = (sequences ?? []).map((s) => s.id);
-  let enrollmentCounts: Record<string, number> = {};
-
-  if (sequenceIds.length > 0) {
-    const { data: counts } = await supabase
-      .from("sequence_enrollments")
-      .select("sequence_id")
-      .in("sequence_id", sequenceIds)
-      .eq("status", "active");
-
-    if (counts) {
-      enrollmentCounts = counts.reduce<Record<string, number>>((acc, row) => {
-        acc[row.sequence_id] = (acc[row.sequence_id] || 0) + 1;
-        return acc;
-      }, {});
-    }
-  }
+  // Counted per sequence: a list of all rows would stop at the API's row limit
+  const enrollmentCounts = Object.fromEntries(
+    await Promise.all(
+      (sequences ?? []).map(async ({ id }) => {
+        const { count } = await supabase
+          .from("sequence_enrollments")
+          .select("id", { count: "exact", head: true })
+          .eq("sequence_id", id)
+          .eq("status", "active");
+        return [id, count ?? 0] as const;
+      })
+    )
+  );
 
   return (
     <div className="flex h-full flex-col">

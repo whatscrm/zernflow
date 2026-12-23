@@ -1,31 +1,32 @@
 "use client";
 
-import { useState } from "react";
-import type { Node, Edge } from "@xyflow/react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { Edge, Node } from "@xyflow/react";
 import {
-  X,
-  Play,
-  MessageSquare,
-  GitBranch,
-  Clock,
-  Tag,
-  Sparkles,
-  Shuffle,
-  Hand,
-  ArrowRight,
-  Globe,
   AlertCircle,
-  CheckCircle2,
-  XCircle,
-  UserPlus,
-  ListOrdered,
+  ChevronDown,
+  ExternalLink,
+  FlaskConical,
+  Play,
+  RotateCcw,
   Send,
-  Zap,
+  TimerOff,
+  X,
 } from "lucide-react";
+import { cn } from "@/lib/utils";
+import { PLATFORM_LABELS } from "@/lib/platforms";
+import type { Platform } from "@/lib/types/database";
 import {
-  simulateFlow,
+  DEFAULT_PERSON,
+  formatDuration,
+  newSimulation,
+  simulateInput,
+  simulateNoReply,
+  waitingTimeout,
+  type SimulatedOption,
+  type SimulatedPerson,
+  type SimulationInput,
   type SimulationStep,
-  type SimulationResult,
 } from "@/lib/flow-engine/simulator";
 
 interface TestPanelProps {
@@ -35,397 +36,428 @@ interface TestPanelProps {
   onHighlightNode: (nodeId: string) => void;
 }
 
-const stepIcons: Record<string, typeof MessageSquare> = {
-  trigger: Zap,
-  message: MessageSquare,
-  condition: GitBranch,
-  delay: Clock,
-  action: Tag,
-  ai_response: Sparkles,
-  split: Shuffle,
-  smart_delay: Clock,
-  human_takeover: Hand,
-  go_to_flow: ArrowRight,
-  enroll_sequence: ListOrdered,
-  subscribe: UserPlus,
-  unsubscribe: UserPlus,
-  comment_reply: Send,
-  private_reply: Send,
-  http_request: Globe,
-  error: AlertCircle,
-  flow_end: CheckCircle2,
+type InputKind = SimulationInput["kind"];
+
+const INPUT_KINDS: Array<{ value: InputKind; label: string; placeholder?: string }> = [
+  { value: "message", label: "Sends a DM", placeholder: "Type a message..." },
+  { value: "comment", label: "Comments on a post", placeholder: "Type a comment..." },
+  { value: "story_reply", label: "Replies to a story", placeholder: "Type a reply..." },
+  { value: "story_mention", label: "Mentions you in a story" },
+  { value: "ref_link", label: "Opens your link", placeholder: "Ref code" },
+  { value: "button", label: "Taps a button (payload)", placeholder: "Payload" },
+];
+
+const KIND_BY_TRIGGER: Record<string, InputKind> = {
+  comment_keyword: "comment",
+  story_reply: "story_reply",
+  story_mention: "story_mention",
+  ref_link: "ref_link",
+  postback: "button",
+  quick_reply: "button",
 };
 
-const stepColors: Record<string, string> = {
-  trigger: "text-amber-600 bg-amber-50 dark:text-amber-400 dark:bg-amber-950",
-  message: "text-blue-600 bg-blue-50 dark:text-blue-400 dark:bg-blue-950",
-  condition:
-    "text-purple-600 bg-purple-50 dark:text-purple-400 dark:bg-purple-950",
-  delay: "text-orange-600 bg-orange-50 dark:text-orange-400 dark:bg-orange-950",
-  action: "text-teal-600 bg-teal-50 dark:text-teal-400 dark:bg-teal-950",
-  ai_response:
-    "text-violet-600 bg-violet-50 dark:text-violet-400 dark:bg-violet-950",
-  split: "text-pink-600 bg-pink-50 dark:text-pink-400 dark:bg-pink-950",
-  smart_delay:
-    "text-orange-600 bg-orange-50 dark:text-orange-400 dark:bg-orange-950",
-  human_takeover:
-    "text-red-600 bg-red-50 dark:text-red-400 dark:bg-red-950",
-  go_to_flow: "text-cyan-600 bg-cyan-50 dark:text-cyan-400 dark:bg-cyan-950",
-  enroll_sequence:
-    "text-indigo-600 bg-indigo-50 dark:text-indigo-400 dark:bg-indigo-950",
-  subscribe: "text-green-600 bg-green-50 dark:text-green-400 dark:bg-green-950",
-  unsubscribe: "text-red-600 bg-red-50 dark:text-red-400 dark:bg-red-950",
-  comment_reply:
-    "text-blue-600 bg-blue-50 dark:text-blue-400 dark:bg-blue-950",
-  private_reply:
-    "text-blue-600 bg-blue-50 dark:text-blue-400 dark:bg-blue-950",
-  http_request:
-    "text-cyan-600 bg-cyan-50 dark:text-cyan-400 dark:bg-cyan-950",
-  error: "text-red-600 bg-red-50 dark:text-red-400 dark:bg-red-950",
-  flow_end: "text-green-600 bg-green-50 dark:text-green-400 dark:bg-green-950",
+const VIA_LABELS = {
+  dm: null,
+  private_reply: "Private reply to the comment",
+  public_reply: "Public reply under the post",
 };
 
-export function TestPanel({
-  nodes,
-  edges,
-  onClose,
-  onHighlightNode,
-}: TestPanelProps) {
-  const [message, setMessage] = useState("help");
-  const [tags, setTags] = useState("");
-  const [result, setResult] = useState<SimulationResult | null>(null);
+const fieldClasses =
+  "w-full rounded-lg border border-border bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary";
 
-  function runTest() {
-    const mockTags = tags
-      .split(",")
-      .map((t) => t.trim())
-      .filter(Boolean);
+/** Starts on the kind of contact this flow's trigger listens for. */
+function initialKind(nodes: Node[]): InputKind {
+  const trigger = nodes.find((n) => n.type === "trigger");
+  return KIND_BY_TRIGGER[(trigger?.data as { triggerType?: string })?.triggerType ?? ""] ?? "message";
+}
 
-    const sim = simulateFlow(nodes, edges, {
-      incomingMessage: message,
-      mockContact: {
-        tags: mockTags,
-        isSubscribed: true,
-      },
-    });
+export function TestPanel({ nodes, edges, onClose, onHighlightNode }: TestPanelProps) {
+  const flow = useMemo(() => ({ nodes, edges }), [nodes, edges]);
+  const [person, setPerson] = useState<SimulatedPerson>(DEFAULT_PERSON);
+  const [tagsText, setTagsText] = useState("");
+  const [showPerson, setShowPerson] = useState(false);
+  const [sim, setSim] = useState(() => newSimulation());
+  const [kind, setKind] = useState<InputKind>(() => initialKind(nodes));
+  const [text, setText] = useState("");
+  const [postId, setPostId] = useState("");
+  const endRef = useRef<HTMLDivElement>(null);
 
-    setResult(sim);
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ block: "nearest" });
+  }, [sim]);
+
+  const kindInfo = INPUT_KINDS.find((k) => k.value === kind)!;
+  const needsText = !!kindInfo.placeholder;
+  const waiting = sim.status === "waiting";
+  const timeout = waiting ? waitingTimeout(flow, sim) : 0;
+
+  /** A different person means a new conversation. */
+  function changePerson(change: Partial<SimulatedPerson>) {
+    const next = { ...person, ...change };
+    setPerson(next);
+    setSim(newSimulation(next));
   }
 
-  function renderStepDetail(step: SimulationStep) {
-    const r = step.result;
+  function act(input: SimulationInput) {
+    setSim((current) => simulateInput(flow, current, input));
+  }
 
-    switch (r.type) {
-      case "trigger":
-        return (
-          <div>
-            <span className="text-xs text-muted-foreground">
-              Type: {r.triggerType}
-              {r.keywords && ` | Keywords: ${r.keywords.join(", ")}`}
-            </span>
-            <div className="mt-1">
-              {r.matched ? (
-                <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600">
-                  <CheckCircle2 className="h-3 w-3" /> Matched
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1 text-xs font-medium text-red-600">
-                  <XCircle className="h-3 w-3" /> Not matched
-                </span>
-              )}
-            </div>
-          </div>
-        );
-
+  function submit() {
+    const value = text.trim();
+    if (needsText && !value) return;
+    switch (kind) {
       case "message":
-        return (
-          <div className="space-y-1">
-            {r.texts.map((text, i) => (
-              <div
-                key={i}
-                className="rounded-lg bg-primary/10 px-3 py-2 text-xs"
-              >
-                {text}
-              </div>
-            ))}
-            {r.buttons && r.buttons.length > 0 && (
-              <div className="flex flex-wrap gap-1 pt-1">
-                {r.buttons.map((b, i) => (
-                  <span
-                    key={i}
-                    className="rounded-md border border-border px-2 py-0.5 text-[10px]"
-                  >
-                    {b.title}
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-        );
-
-      case "condition":
-        return (
-          <div>
-            <div className="space-y-0.5">
-              {r.conditions.map((c, i) => (
-                <p key={i} className="text-xs text-muted-foreground font-mono">
-                  {c}
-                </p>
-              ))}
-            </div>
-            <div className="mt-1">
-              <span
-                className={`inline-flex items-center gap-1 text-xs font-medium ${
-                  r.result ? "text-emerald-600" : "text-red-600"
-                }`}
-              >
-                {r.result ? (
-                  <CheckCircle2 className="h-3 w-3" />
-                ) : (
-                  <XCircle className="h-3 w-3" />
-                )}
-                {r.result ? "TRUE" : "FALSE"} &rarr; {r.path} path
-              </span>
-            </div>
-          </div>
-        );
-
-      case "delay":
-        return (
-          <p className="text-xs text-muted-foreground">
-            Would wait {r.duration} {r.unit}{" "}
-            <span className="text-amber-600">(skipped in test)</span>
-          </p>
-        );
-
-      case "action":
-        return (
-          <p className="text-xs text-muted-foreground">{r.detail}</p>
-        );
-
-      case "ai_response":
-        return (
-          <p className="text-xs text-muted-foreground">
-            {r.mode === "skipped"
-              ? "AI would generate a response here"
-              : r.text}
-          </p>
-        );
-
-      case "split":
-        return (
-          <p className="text-xs text-muted-foreground">
-            Randomly selected: <strong>{r.selectedPath}</strong> (weight:{" "}
-            {r.weight})
-          </p>
-        );
-
-      case "smart_delay":
-        return (
-          <p className="text-xs text-muted-foreground">
-            Would wait for next user message{" "}
-            <span className="text-amber-600">(paused)</span>
-          </p>
-        );
-
-      case "human_takeover":
-        return (
-          <p className="text-xs text-muted-foreground">
-            Automation paused, flagged for human review
-          </p>
-        );
-
-      case "go_to_flow":
-        return (
-          <p className="text-xs text-muted-foreground">
-            Would jump to flow: <span className="font-mono">{r.flowId}</span>
-          </p>
-        );
-
-      case "enroll_sequence":
-        return (
-          <p className="text-xs text-muted-foreground">
-            Would enroll in sequence:{" "}
-            <span className="font-mono">{r.sequenceId}</span>
-          </p>
-        );
-
-      case "subscribe":
-        return (
-          <p className="text-xs text-muted-foreground">
-            Contact would be subscribed
-          </p>
-        );
-
-      case "unsubscribe":
-        return (
-          <p className="text-xs text-muted-foreground">
-            Contact would be unsubscribed
-          </p>
-        );
-
-      case "comment_reply":
-        return (
-          <div className="rounded-lg bg-primary/10 px-3 py-2 text-xs">
-            {r.text || "(empty)"}
-          </div>
-        );
-
-      case "private_reply":
-        return (
-          <div className="rounded-lg bg-primary/10 px-3 py-2 text-xs">
-            {r.text || "(empty)"}
-          </div>
-        );
-
-      case "http_request":
-        return (
-          <p className="text-xs text-muted-foreground font-mono">
-            {r.method} {r.url}
-          </p>
-        );
-
-      case "error":
-        return (
-          <p className="text-xs text-red-600">{r.message}</p>
-        );
-
-      case "flow_end":
-        return (
-          <p className="text-xs text-emerald-600 font-medium">
-            Flow completed successfully
-          </p>
-        );
-
-      default:
-        return null;
+      case "story_reply":
+        act({ kind, text: value });
+        break;
+      case "comment":
+        act({ kind, text: value, postId: postId.trim() || undefined });
+        break;
+      case "story_mention":
+        act({ kind });
+        break;
+      case "ref_link":
+        act({ kind, ref: value });
+        break;
+      case "button":
+        act({ kind, payload: value });
+        break;
     }
+    setText("");
+    // Whatever started it, the conversation goes on in DMs.
+    setKind("message");
+  }
+
+  function restart() {
+    setSim(newSimulation(person));
+    setKind(initialKind(nodes));
+    setText("");
   }
 
   return (
     <div className="flex w-80 flex-col border-l border-border bg-card">
-      {/* Header */}
       <div className="flex items-center justify-between border-b border-border px-4 py-3">
         <div className="flex items-center gap-2">
           <Play className="h-4 w-4 text-muted-foreground" />
           <h3 className="text-sm font-semibold">Test Flow</h3>
         </div>
-        <button
-          onClick={onClose}
-          className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={restart}
+            className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
+            aria-label="Start over"
+            title="Start over"
+          >
+            <RotateCcw className="h-4 w-4" />
+          </button>
+          <button
+            onClick={onClose}
+            className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
+            aria-label="Close"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
-      {/* Config */}
-      <div className="space-y-3 border-b border-border p-4">
-        <div>
-          <label className="mb-1 block text-xs font-medium text-muted-foreground">
-            Simulated Message
-          </label>
-          <input
-            type="text"
-            value={message}
-            onChange={(e) => setMessage(e.target.value)}
-            placeholder="Type a test message..."
-            className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
-            onKeyDown={(e) => {
-              if (e.key === "Enter") runTest();
-            }}
-          />
-        </div>
-        <div>
-          <label className="mb-1 block text-xs font-medium text-muted-foreground">
-            Mock Tags (comma-separated)
-          </label>
-          <input
-            type="text"
-            value={tags}
-            onChange={(e) => setTags(e.target.value)}
-            placeholder="vip, premium"
-            className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
-          />
-        </div>
+      <div className="border-b border-border">
         <button
-          onClick={runTest}
-          className="flex w-full items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 transition-opacity"
+          onClick={() => setShowPerson((v) => !v)}
+          aria-expanded={showPerson}
+          className="flex w-full items-center justify-between px-4 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
         >
-          <Play className="h-3.5 w-3.5" />
-          Run Test
+          Test person: {person.name || "no name"}
+          <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", showPerson && "rotate-180")} />
         </button>
-      </div>
-
-      {/* Results */}
-      <div className="flex-1 overflow-y-auto p-4">
-        {!result ? (
-          <div className="py-8 text-center">
-            <Play className="mx-auto h-8 w-8 text-muted-foreground/50" />
-            <p className="mt-2 text-sm text-muted-foreground">
-              Run a test to see the flow path
-            </p>
-            <p className="mt-1 text-xs text-muted-foreground/70">
-              The simulator traces the execution path without sending real
-              messages.
-            </p>
-          </div>
-        ) : (
-          <div className="space-y-0">
-            {/* Errors */}
-            {result.errors.length > 0 && (
-              <div className="mb-3 space-y-1">
-                {result.errors.map((err, i) => (
-                  <div
-                    key={i}
-                    className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 dark:border-red-900 dark:bg-red-950 p-2"
-                  >
-                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
-                    <p className="text-xs text-red-700 dark:text-red-400">
-                      {err}
-                    </p>
-                  </div>
+        {showPerson && (
+          <div className="space-y-3 px-4 pb-4">
+            <Field label="Name">
+              <input
+                type="text"
+                value={person.name}
+                onChange={(e) => changePerson({ name: e.target.value })}
+                className={fieldClasses}
+              />
+            </Field>
+            <Field label="Tags (comma-separated)">
+              <input
+                type="text"
+                value={tagsText}
+                onChange={(e) => {
+                  setTagsText(e.target.value);
+                  changePerson({
+                    tags: e.target.value.split(",").map((t) => t.trim()).filter(Boolean),
+                  });
+                }}
+                placeholder="vip, premium"
+                className={fieldClasses}
+              />
+            </Field>
+            <Field label="Platform">
+              <select
+                value={person.platform}
+                onChange={(e) => changePerson({ platform: e.target.value as Platform })}
+                className={fieldClasses}
+              >
+                {Object.entries(PLATFORM_LABELS).map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
                 ))}
-              </div>
-            )}
-
-            {/* Steps timeline */}
-            {result.steps.map((step, i) => {
-              const Icon =
-                stepIcons[step.result.type] || AlertCircle;
-              const colorClass =
-                stepColors[step.result.type] || stepColors.error;
-              const isLast = i === result.steps.length - 1;
-
-              return (
-                <div key={i} className="flex gap-3">
-                  {/* Timeline line */}
-                  <div className="flex flex-col items-center">
-                    <div
-                      className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full ${colorClass}`}
-                    >
-                      <Icon className="h-3.5 w-3.5" />
-                    </div>
-                    {!isLast && (
-                      <div className="w-px flex-1 bg-border" />
-                    )}
-                  </div>
-
-                  {/* Content */}
-                  <div
-                    className="min-w-0 flex-1 pb-4 cursor-pointer"
-                    onClick={() => onHighlightNode(step.nodeId)}
-                  >
-                    <p className="text-xs font-medium leading-7">
-                      {step.nodeLabel}
-                    </p>
-                    {renderStepDetail(step)}
-                  </div>
-                </div>
-              );
-            })}
+              </select>
+            </Field>
+            <div className="space-y-1.5">
+              <Toggle
+                label="Writes for the first time"
+                checked={person.isNew}
+                onChange={(isNew) => changePerson({ isNew })}
+              />
+              <Toggle
+                label="Follows you"
+                checked={person.isFollower === true}
+                onChange={(isFollower) => changePerson({ isFollower })}
+              />
+              <Toggle
+                label="Within business hours"
+                checked={person.withinBusinessHours}
+                onChange={(withinBusinessHours) => changePerson({ withinBusinessHours })}
+              />
+              <Toggle
+                label="The AI doesn't know the answer"
+                checked={person.aiHandsOff}
+                onChange={(aiHandsOff) => changePerson({ aiHandsOff })}
+              />
+            </div>
+            <p className="text-[11px] text-muted-foreground/70">Changing this starts the test over.</p>
           </div>
         )}
       </div>
+
+      <div className="flex-1 space-y-2 overflow-y-auto p-4">
+        {sim.steps.length === 0 && (
+          <div className="py-8 text-center">
+            <Play className="mx-auto h-8 w-8 text-muted-foreground/50" />
+            <p className="mt-2 text-sm text-muted-foreground">Write as a customer would</p>
+            <p className="mt-1 text-xs text-muted-foreground/70">
+              You&apos;ll see what they would get. Nothing is really sent, and AI and HTTP steps are
+              only simulated. Rules from other flows, Growth and Settings are not included.
+            </p>
+          </div>
+        )}
+        {sim.steps.map((step, i) => (
+          <Step
+            key={i}
+            step={step}
+            onSelect={step.nodeId ? () => onHighlightNode(step.nodeId!) : undefined}
+            onTap={(option) => act({ kind: "button", payload: option.payload!, title: option.title })}
+          />
+        ))}
+        {waiting && (
+          <div className="rounded-lg border border-dashed border-border p-3 text-center">
+            <p className="text-xs text-muted-foreground">
+              Waiting for a reply{timeout ? `, up to ${formatDuration(timeout)}` : ""}
+            </p>
+            <button
+              onClick={() => setSim((current) => simulateNoReply(flow, current))}
+              className="mt-2 inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
+            >
+              <TimerOff className="h-3 w-3" />
+              No reply
+            </button>
+          </div>
+        )}
+        <div ref={endRef} />
+      </div>
+
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit();
+        }}
+        className="space-y-2 border-t border-border p-4"
+      >
+        <select
+          value={kind}
+          onChange={(e) => setKind(e.target.value as InputKind)}
+          aria-label="What the person does"
+          className={cn(fieldClasses, "py-1.5 text-xs")}
+        >
+          {INPUT_KINDS.map((k) => (
+            <option key={k.value} value={k.value}>
+              {k.label}
+            </option>
+          ))}
+        </select>
+        {kind === "comment" && (
+          <input
+            type="text"
+            value={postId}
+            onChange={(e) => setPostId(e.target.value)}
+            placeholder="Post ID (optional)"
+            aria-label="Post ID"
+            className={cn(fieldClasses, "py-1.5 text-xs")}
+          />
+        )}
+        <div className="flex gap-2">
+          {needsText && (
+            <input
+              type="text"
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              placeholder={kindInfo.placeholder}
+              aria-label={kindInfo.label}
+              className={cn(fieldClasses, "min-w-0 flex-1")}
+            />
+          )}
+          <button
+            type="submit"
+            disabled={needsText && !text.trim()}
+            className={cn(
+              "inline-flex items-center justify-center gap-2 rounded-lg bg-primary px-3 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50 transition-opacity",
+              !needsText && "w-full"
+            )}
+            aria-label="Send"
+          >
+            <Send className="h-4 w-4" />
+            {!needsText && "Try it"}
+          </button>
+        </div>
+      </form>
     </div>
+  );
+}
+
+function Step({
+  step,
+  onSelect,
+  onTap,
+}: {
+  step: SimulationStep;
+  onSelect?: () => void;
+  onTap: (option: SimulatedOption) => void;
+}) {
+  const selectable = onSelect && "cursor-pointer";
+
+  if (step.kind === "customer") {
+    return (
+      <div className="ml-auto w-fit max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-sm bg-primary px-3 py-2 text-xs text-primary-foreground">
+        {step.text}
+      </div>
+    );
+  }
+
+  if (step.kind === "problem") {
+    return (
+      <div
+        onClick={onSelect}
+        className={cn(
+          "flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-2 dark:border-red-900 dark:bg-red-950",
+          selectable
+        )}
+      >
+        <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
+        <p className="text-xs text-red-700 dark:text-red-400">{step.text}</p>
+      </div>
+    );
+  }
+
+  if (step.kind === "event") {
+    return (
+      <div onClick={onSelect} className={cn("px-2 py-0.5 text-center", selectable)}>
+        <p className="text-[11px] font-medium text-muted-foreground">
+          {step.label}
+          {step.simulated && <SimulatedBadge />}
+        </p>
+        {step.detail && (
+          <p className="break-words text-[11px] text-muted-foreground/70">{step.detail}</p>
+        )}
+      </div>
+    );
+  }
+
+  const via = VIA_LABELS[step.via];
+  return (
+    <div className="max-w-[85%] space-y-1">
+      {(via || step.simulated) && (
+        <p className="text-[10px] font-medium text-muted-foreground">
+          {via}
+          {step.simulated && <SimulatedBadge />}
+        </p>
+      )}
+      <div
+        onClick={onSelect}
+        className={cn("space-y-1.5 rounded-2xl rounded-bl-sm bg-muted px-3 py-2 text-xs", selectable)}
+      >
+        {step.text && <p className="whitespace-pre-wrap break-words">{step.text}</p>}
+        {step.media && (
+          <p className="break-all text-muted-foreground">
+            [{step.media.type}] {step.media.url}
+          </p>
+        )}
+        {step.cards?.map((card, i) => (
+          <div key={i} className="rounded-md border border-border bg-card p-2">
+            <p className="font-medium">{card.title}</p>
+            {card.subtitle && <p className="text-muted-foreground">{card.subtitle}</p>}
+          </div>
+        ))}
+      </div>
+      {step.options.length > 0 && (
+        <div className="flex flex-wrap gap-1">
+          {step.options.map((option, i) => (
+            <button
+              key={i}
+              onClick={() => onTap(option)}
+              disabled={!option.payload}
+              title={
+                option.isLink
+                  ? `Opens ${option.url || "nothing: no link set"}`
+                  : option.payload
+                    ? undefined
+                    : "Not connected: a tap does nothing in this flow"
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] font-medium enabled:hover:border-primary enabled:hover:text-primary disabled:text-muted-foreground transition-colors"
+            >
+              {option.title || "(no title)"}
+              {option.isLink && <ExternalLink className="h-2.5 w-2.5" />}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SimulatedBadge() {
+  return (
+    <span className="ml-1.5 inline-flex items-center gap-0.5 rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-900/30 dark:text-amber-400">
+      <FlaskConical className="h-2.5 w-2.5" />
+      Simulated
+    </span>
+  );
+}
+
+function Field({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <label className="block">
+      <span className="mb-1 block text-xs font-medium text-muted-foreground">{label}</span>
+      {children}
+    </label>
+  );
+}
+
+function Toggle({
+  label,
+  checked,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label className="flex items-center gap-2 text-xs text-foreground">
+      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+      {label}
+    </label>
   );
 }

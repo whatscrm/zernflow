@@ -1,56 +1,31 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@/lib/supabase/server";
+import { apiContext, apiError, isErrorResponse } from "@/lib/api";
 
+/** POST: copies an old version into the draft. What is live stays live until Publish. */
 export async function POST(
   _request: NextRequest,
   { params }: { params: Promise<{ flowId: string; versionId: string }> }
 ) {
   const { flowId, versionId } = await params;
-  const supabase = await createClient();
+  const ctx = await apiContext();
+  if (isErrorResponse(ctx)) return ctx;
+  const { supabase, workspace } = ctx;
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user)
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
-  // Verify user has access
-  const { data: membership } = await supabase
-    .from("workspace_members")
-    .select("workspace_id")
-    .eq("user_id", user.id)
-    .limit(1)
-    .single();
-
-  if (!membership)
-    return NextResponse.json({ error: "No workspace" }, { status: 404 });
-
-  // Get the version
-  const { data: version, error: vErr } = await supabase
+  const { data: version } = await supabase
     .from("flow_versions")
-    .select("nodes, edges, viewport")
+    .select("nodes, edges, viewport, flows!inner(workspace_id)")
     .eq("id", versionId)
     .eq("flow_id", flowId)
-    .single();
+    .eq("flows.workspace_id", workspace.id)
+    .maybeSingle();
+  if (!version) return apiError("Version not found", 404);
 
-  if (vErr || !version)
-    return NextResponse.json({ error: "Version not found" }, { status: 404 });
-
-  // Restore: copy nodes/edges/viewport back, set status to draft
+  const { nodes, edges, viewport } = version;
   const { error } = await supabase
     .from("flows")
-    .update({
-      nodes: version.nodes,
-      edges: version.edges,
-      viewport: version.viewport,
-      status: "draft",
-      updated_at: new Date().toISOString(),
-    })
+    .update({ nodes, edges, viewport })
     .eq("id", flowId)
-    .eq("workspace_id", membership.workspace_id);
-
-  if (error)
-    return NextResponse.json({ error: error.message }, { status: 500 });
-
-  return NextResponse.json({ ok: true });
+    .eq("workspace_id", workspace.id);
+  if (error) return apiError(error.message, 500);
+  return NextResponse.json({ nodes, edges, viewport });
 }

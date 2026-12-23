@@ -2,7 +2,7 @@
 
 import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Upload, Download, Loader2, GitBranch, FileJson, X, Trash2 } from "lucide-react";
+import { Upload, Download, Loader2, GitBranch, Trash2, Copy, PowerOff } from "lucide-react";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import type { Json } from "@/lib/types/database";
 
@@ -67,6 +67,95 @@ export function ExportFlowButton({
   );
 }
 
+const iconButtonClasses =
+  "flex h-7 w-7 items-center justify-center rounded-md border border-border bg-card text-muted-foreground/60 hover:bg-muted hover:text-muted-foreground transition-colors disabled:opacity-50";
+
+/** Sends one request, reports what went wrong, and refreshes the list. */
+function useFlowRequest(failure: string) {
+  const router = useRouter();
+  const [busy, setBusy] = useState(false);
+
+  async function run(url: string, method: "POST" | "DELETE") {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await fetch(url, { method });
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        alert(body?.error || failure);
+        return;
+      }
+      router.refresh();
+    } catch {
+      alert(failure);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return { busy, run };
+}
+
+export function DuplicateFlowButton({ flow }: { flow: { id: string; name: string } }) {
+  const { busy, run } = useFlowRequest("Failed to duplicate flow. Please try again.");
+
+  return (
+    <button
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        run(`/api/v1/flows/${flow.id}/duplicate`, "POST");
+      }}
+      disabled={busy}
+      className={iconButtonClasses}
+      aria-label={`Duplicate ${flow.name}`}
+      title="Duplicate"
+    >
+      {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Copy className="h-3.5 w-3.5" />}
+    </button>
+  );
+}
+
+export function UnpublishFlowButton({ flow }: { flow: { id: string; name: string } }) {
+  const { busy, run } = useFlowRequest("Failed to unpublish flow. Please try again.");
+  const [confirmOpen, setConfirmOpen] = useState(false);
+
+  return (
+    // Inside the flow card's <Link>, like DeleteFlowButton
+    <span
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+    >
+      <button
+        onClick={() => setConfirmOpen(true)}
+        disabled={busy}
+        className={iconButtonClasses}
+        aria-label={`Unpublish ${flow.name}`}
+        title="Unpublish"
+      >
+        {busy ? (
+          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+        ) : (
+          <PowerOff className="h-3.5 w-3.5" />
+        )}
+      </button>
+      <ConfirmDialog
+        open={confirmOpen}
+        title="Unpublish flow"
+        message={`"${flow.name}" stops answering right away, and conversations that are in the middle of it end. You can publish it again at any time.`}
+        confirmLabel="Unpublish"
+        onConfirm={() => {
+          setConfirmOpen(false);
+          run(`/api/v1/flows/${flow.id}/publish`, "DELETE");
+        }}
+        onCancel={() => setConfirmOpen(false)}
+      />
+    </span>
+  );
+}
+
 export function DeleteFlowButton({
   flow,
 }: {
@@ -85,8 +174,8 @@ export function DeleteFlowButton({
       });
 
       if (!res.ok) {
-        console.error("Failed to delete flow");
-        alert("Failed to delete flow. Please try again.");
+        const body = await res.json().catch(() => null);
+        alert(body?.error || "Failed to delete flow. Please try again.");
         return;
       }
 

@@ -12,6 +12,7 @@ export default async function ChannelsPage() {
 
   return (
     <ChannelsView
+      key={workspace.id}
       channels={channels ?? []}
       workspaceId={workspace.id}
     />

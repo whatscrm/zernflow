@@ -19,7 +19,7 @@ interface CarouselElement {
   buttons?: Button[];
 }
 
-interface MessageContent {
+export interface MessageContent {
   text?: string;
   imageUrl?: string;
   quickReplies?: QuickReply[];
@@ -27,7 +27,7 @@ interface MessageContent {
   carousel?: { elements: CarouselElement[] };
 }
 
-interface AdaptedMessage {
+export interface AdaptedMessage {
   text: string;
   imageUrl?: string;
   quickReplies?: QuickReply[];
@@ -87,6 +87,26 @@ export function adaptMessage(
   }
 }
 
+/** Limits Meta enforces; anything beyond them makes the whole send fail. */
+const META_MAX_BUTTONS = 3;
+const META_MAX_QUICK_REPLIES = 13;
+const META_MAX_CARDS = 10;
+const META_MAX_BUTTON_TITLE = 20;
+const META_MAX_CARD_TEXT = 80;
+
+const clip = (text: string, max: number) => Array.from(text).slice(0, max).join("");
+
+function metaButtons(buttons: Button[] | undefined): Button[] {
+  return (buttons ?? [])
+    .filter((b) => b.title?.trim() && (b.type !== "url" || b.url?.trim()))
+    .slice(0, META_MAX_BUTTONS)
+    .map((b) => ({
+      type: b.type,
+      title: clip(b.title.trim(), META_MAX_BUTTON_TITLE),
+      ...(b.type === "url" ? { url: b.url!.trim() } : { payload: b.payload || b.title.trim() }),
+    }));
+}
+
 function adaptForMeta(content: MessageContent): AdaptedMessage {
   const result: AdaptedMessage = {
     text: content.text || "",
@@ -94,30 +114,41 @@ function adaptForMeta(content: MessageContent): AdaptedMessage {
   };
 
   // Carousel takes priority: send as generic template
-  if (content.carousel?.elements?.length) {
+  const cards = (content.carousel?.elements ?? []).filter((el) => el.title?.trim());
+  if (cards.length) {
     result.template = {
       type: "generic",
-      elements: content.carousel.elements.map((el) => ({
-        title: el.title,
-        subtitle: el.subtitle,
-        imageUrl: el.imageUrl,
-        buttons: el.buttons?.map((btn) => ({
-          type: btn.type,
-          title: btn.title,
-          url: btn.url,
-          payload: btn.payload,
-        })),
-      })),
+      elements: cards.slice(0, META_MAX_CARDS).map((el) => {
+        const buttons = metaButtons(el.buttons);
+        return {
+          title: clip(el.title, META_MAX_CARD_TEXT),
+          subtitle: el.subtitle ? clip(el.subtitle, META_MAX_CARD_TEXT) : undefined,
+          imageUrl: el.imageUrl || undefined,
+          buttons: buttons.length ? buttons : undefined,
+        };
+      }),
     };
     return result;
   }
 
-  // Pass through buttons and quick replies for the SDK
-  if (content.buttons?.length) {
-    result.buttons = content.buttons;
-  }
-  if (content.quickReplies?.length) {
-    result.quickReplies = content.quickReplies;
+  const buttons = metaButtons(content.buttons);
+  const quickReplies = (content.quickReplies ?? [])
+    .filter((q) => q.title?.trim())
+    .map((q) => ({
+      title: clip(q.title.trim(), META_MAX_BUTTON_TITLE),
+      payload: q.payload || q.title.trim(),
+    }));
+
+  // The API takes one or the other. Reply-type buttons can become chips.
+  if (buttons.length && quickReplies.length && buttons.every((b) => b.type === "postback")) {
+    result.quickReplies = [
+      ...buttons.map((b) => ({ title: b.title, payload: b.payload! })),
+      ...quickReplies,
+    ].slice(0, META_MAX_QUICK_REPLIES);
+  } else if (buttons.length) {
+    result.buttons = buttons;
+  } else if (quickReplies.length) {
+    result.quickReplies = quickReplies.slice(0, META_MAX_QUICK_REPLIES);
   }
 
   return result;
@@ -244,16 +275,4 @@ function adaptCarouselToText(
     : cards.join("\n\n");
 
   return { text, imageUrl };
-}
-
-/**
- * Parse a numbered response (e.g., "1" or "2") back to a quick reply payload.
- */
-export function parseNumberedResponse(
-  text: string,
-  options: QuickReply[]
-): string | null {
-  const num = parseInt(text.trim(), 10);
-  if (isNaN(num) || num < 1 || num > options.length) return null;
-  return options[num - 1].payload;
 }

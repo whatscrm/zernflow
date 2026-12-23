@@ -1,87 +1,57 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@/lib/supabase/server";
-import { createZernioClient } from "@/lib/zernio-client";
+import { apiContext, apiError, isErrorResponse, readJson } from "@/lib/api";
+import { createZernioClient, type Zernio } from "@/lib/zernio-client";
 import { PLATFORMS, isSupportedPlatform } from "@/lib/platforms";
 
-async function getWorkspace(supabase: Awaited<ReturnType<typeof createClient>>) {
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return null;
-
-  const { data: membership } = await supabase
-    .from("workspace_members")
-    .select("workspace_id, workspaces(*)")
-    .eq("user_id", user.id)
-    .limit(1)
-    .single();
-
-  if (!membership?.workspaces) return null;
-  return membership.workspaces;
-}
-
 /**
- * POST /api/v1/channels/connect
+ * POST /api/v1/channels/connect { platform, profileId? }
  *
- * Returns Zernio's OAuth/connect URL for the given platform.
- * Zernio handles the entire connection flow (OAuth, page selection, etc.)
- * and redirects back to our callback URL when done.
+ * Returns Zernio's connect URL. Zernio handles the whole flow (OAuth, page
+ * selection...) and redirects back to our callback page. Any number of accounts
+ * can be connected, also several of the same platform.
  */
 export async function POST(request: NextRequest) {
-  const supabase = await createClient();
-  const workspace = await getWorkspace(supabase);
-  if (!workspace)
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
-  if (!workspace.late_api_key_encrypted) {
-    return NextResponse.json(
-      { error: "Zernio API key not configured. Go to Settings first." },
-      { status: 400 }
-    );
+  const ctx = await apiContext();
+  if (isErrorResponse(ctx)) return ctx;
+  if (!ctx.workspace.late_api_key_encrypted) {
+    return apiError("Zernio API key not configured. Go to Settings first.");
   }
 
-  const { platform } = await request.json();
-
+  const { platform, profileId } = await readJson(request);
   if (!isSupportedPlatform(platform)) {
-    return NextResponse.json(
-      { error: `Unsupported platform. Must be one of: ${PLATFORMS.join(", ")}` },
-      { status: 400 }
-    );
+    return apiError(`Unsupported platform. Must be one of: ${PLATFORMS.join(", ")}`);
   }
-
-  const zernio = createZernioClient(workspace.late_api_key_encrypted);
 
   try {
-    // Get profile ID (required by Zernio's connect endpoint)
-    const profilesRes = await zernio.profiles.listProfiles();
-    const profiles = profilesRes.data?.profiles ?? [];
-    if (profiles.length === 0) {
-      return NextResponse.json(
-        { error: "No Zernio profiles found. Create one in your Zernio dashboard first." },
-        { status: 400 }
-      );
-    }
-
-    const profileId = profiles[0]._id!;
-    const appUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
-    const callbackUrl = `${appUrl}/dashboard/channels/callback`;
-
-    // Zernio handles everything: OAuth, page selection, Bluesky credentials, Telegram code
+    const zernio = createZernioClient(ctx.workspace.late_api_key_encrypted);
+    const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000")
+      .trim()
+      .replace(/\/$/, "");
     const res = await zernio.connect.getConnectUrl({
       path: { platform },
-      query: { profileId, redirect_url: callbackUrl },
+      query: {
+        profileId: await resolveProfile(zernio, ctx.workspace.name, profileId),
+        redirect_url: `${appUrl}/dashboard/channels/callback`,
+      },
     });
-
-    if (!res.data?.authUrl) {
-      return NextResponse.json({ error: "Failed to get connect URL" }, { status: 500 });
-    }
-
+    if (!res.data?.authUrl) return apiError("Zernio returned no connect link", 502);
     return NextResponse.json({ authUrl: res.data.authUrl });
   } catch (error) {
     console.error("Failed to get connect URL:", error);
-    return NextResponse.json(
-      { error: `Connection failed: ${error instanceof Error ? error.message : String(error)}` },
-      { status: 500 }
-    );
+    return apiError(`Connection failed: ${error instanceof Error ? error.message : error}`, 502);
   }
+}
+
+async function resolveProfile(zernio: Zernio, name: string, wanted: unknown): Promise<string> {
+  const profiles = ((await zernio.profiles.listProfiles()).data?.profiles ?? []) as Array<{
+    _id?: string;
+    isDefault?: boolean;
+  }>;
+  const profile =
+    profiles.find((p) => p._id === wanted) ?? profiles.find((p) => p.isDefault) ?? profiles[0];
+  if (profile?._id) return profile._id;
+  const created = await zernio.profiles.createProfile({ body: { name } });
+  const id = created.data?.profile?._id;
+  if (!id) throw new Error("No Zernio profile exists and none could be created");
+  return id;
 }

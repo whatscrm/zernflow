@@ -3,25 +3,14 @@
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { GitBranch } from "lucide-react";
 import { cn } from "@/lib/utils";
+import type { FlowCondition } from "@/lib/flow-engine/graph";
+import { describeCondition } from "../panels/conditions";
 
 export interface ConditionNodeProps {
   label?: string;
-  conditions?: Array<{
-    field: string;
-    operator: string;
-    value: string;
-  }>;
+  conditions?: FlowCondition[];
   logic?: "and" | "or";
 }
-
-const operatorLabels: Record<string, string> = {
-  equals: "=",
-  not_equals: "!=",
-  contains: "contains",
-  exists: "exists",
-  gt: ">",
-  lt: "<",
-};
 
 export function ConditionNode({ data, selected }: NodeProps) {
   const nodeData = data as ConditionNodeProps;
@@ -50,13 +39,13 @@ export function ConditionNode({ data, selected }: NodeProps) {
         {conditions.length > 0 ? (
           <div className="mt-1 space-y-1">
             {conditions.slice(0, 2).map((c, i) => (
-              <p key={i} className="text-xs text-muted-foreground">
+              <p key={i} className="truncate text-xs text-muted-foreground">
                 {i > 0 && (
                   <span className="font-medium uppercase text-amber-600">
                     {logic}{" "}
                   </span>
                 )}
-                {c.field} {operatorLabels[c.operator] || c.operator} {c.value}
+                {describeCondition(c)}
               </p>
             ))}
             {conditions.length > 2 && (

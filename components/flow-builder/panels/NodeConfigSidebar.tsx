@@ -11,6 +11,9 @@ import { ConditionPanel } from "./ConditionPanel";
 import { DelayPanel } from "./DelayPanel";
 import { ActionPanel } from "./ActionPanel";
 import { AiResponsePanel } from "./AiResponsePanel";
+import { slugify } from "@/lib/flow-engine/graph";
+import { realType } from "../graph-utils";
+import { ACTION_TYPES, actionInfo } from "../nodes/action-node";
 
 interface NodeConfigSidebarProps {
   node: Node;
@@ -45,32 +48,39 @@ function getFlowVariables({
   nodes: Node[];
   edges: Edge[];
 }): string[] {
-  const variables = ["message"];
+  const variables = new Set(["first_name", "name", "username", "message"]);
 
-  const triggerNode = nodes.find((n) => n.type === "trigger");
-  const triggerType = (triggerNode?.data as Record<string, unknown> | undefined)
-    ?.triggerType as string | undefined;
-  if (triggerType === "comment_keyword") {
-    variables.push("comment_id", "comment_text", "commenter_name", "post_id");
-  }
-
-  // Producer-derived variables are only offered when the producing node runs before this one.
+  // Only offer what a step before this one has produced.
   const upstreamIds = getUpstreamNodeIds(node.id, edges);
-
-  if (nodes.some((n) => n.type === "aiResponse" && upstreamIds.has(n.id))) {
-    variables.push("ai_response");
-  }
-
   for (const n of nodes) {
-    if (n.type !== "httpRequest" || !upstreamIds.has(n.id)) continue;
-    const responseVariable = (n.data as Record<string, unknown>)
-      .responseVariable as string | undefined;
-    if (responseVariable && !variables.includes(responseVariable)) {
-      variables.push(responseVariable);
+    if (!upstreamIds.has(n.id)) continue;
+    const data = n.data as Record<string, unknown>;
+    const field = (key: string) => (typeof data[key] === "string" ? (data[key] as string) : "");
+    switch (realType(n)) {
+      case "trigger":
+        if (data.triggerType === "comment_keyword") {
+          for (const v of ["commenter_name", "comment_text", "comment_id", "post_id"]) variables.add(v);
+        }
+        break;
+      case "askQuestion":
+        variables.add("answer");
+        if (data.answerType === "email") variables.add("email");
+        variables.add(slugify(field("saveTo")));
+        break;
+      case "setCustomField":
+        variables.add(slugify(field("fieldSlug")));
+        break;
+      case "httpRequest":
+        variables.add("http_status");
+        variables.add(field("responseVariable").trim());
+        break;
+      case "aiResponse":
+        variables.add("ai_response");
+        break;
     }
   }
-
-  return variables;
+  variables.delete("");
+  return [...variables];
 }
 
 const nodeTypeConfig: Record<string, { label: string; icon: typeof Cog; color: string; borderColor: string }> = {
@@ -107,14 +117,16 @@ const nodeTypeConfig: Record<string, { label: string; icon: typeof Cog; color: s
   action: {
     label: "Action",
     icon: Cog,
-    color: "bg-muted0",
+    color: "bg-gray-500",
     borderColor: "border-muted-foreground",
   },
 };
 
 export function NodeConfigSidebar({ node, nodes, edges, onChange, onClose, onDelete }: NodeConfigSidebarProps) {
-  const nodeType = node.type || "action";
-  const config = nodeTypeConfig[nodeType] || nodeTypeConfig.action;
+  const nodeType = realType(node);
+  const config = ACTION_TYPES.includes(nodeType)
+    ? { ...nodeTypeConfig.action, ...actionInfo(nodeType) }
+    : nodeTypeConfig[nodeType] || nodeTypeConfig.action;
   const Icon = config.icon;
 
   // Close on Escape
@@ -144,6 +156,7 @@ export function NodeConfigSidebar({ node, nodes, edges, onChange, onClose, onDel
 
   function renderPanel() {
     const data = node.data as Record<string, unknown>;
+    const variables = getFlowVariables({ node, nodes, edges });
     switch (nodeType) {
       case "trigger":
         return <TriggerPanel data={data} onChange={handleChange} />;
@@ -152,22 +165,23 @@ export function NodeConfigSidebar({ node, nodes, edges, onChange, onClose, onDel
           <SendMessagePanel
             data={data}
             onChange={handleChange}
-            availableVariables={getFlowVariables({ node, nodes, edges })}
+            availableVariables={variables}
           />
         );
       case "condition":
-        return <ConditionPanel data={data} onChange={handleChange} />;
+        return <ConditionPanel data={data} onChange={handleChange} variables={variables} />;
       case "delay":
         return <DelayPanel data={data} onChange={handleChange} />;
       case "aiResponse":
         return <AiResponsePanel data={data} onChange={handleChange} />;
-      case "action":
-        return <ActionPanel data={data} onChange={handleChange} />;
       default:
         return (
-          <p className="text-sm text-muted-foreground">
-            No configuration panel available for this node type.
-          </p>
+          <ActionPanel
+            actionType={nodeType}
+            data={data}
+            onChange={handleChange}
+            variables={variables}
+          />
         );
     }
   }
@@ -227,7 +241,7 @@ export function NodeConfigSidebar({ node, nodes, edges, onChange, onClose, onDel
       </div>
 
       {/* Panel Content */}
-      <div className="flex-1 overflow-y-auto px-4 py-4">
+      <div key={node.id} className="flex-1 overflow-y-auto px-4 py-4">
         {renderPanel()}
       </div>
 

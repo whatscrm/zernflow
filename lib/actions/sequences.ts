@@ -2,6 +2,7 @@
 
 import { getWorkspace } from "@/lib/workspace";
 import { revalidatePath } from "next/cache";
+import { enrollInSequence } from "@/lib/sequence-enrollment";
 import type { SequenceStep } from "@/lib/types/database";
 
 export async function createSequence(name: string) {
@@ -83,52 +84,26 @@ export async function enrollContact(
 ) {
   const { workspace, supabase } = await getWorkspace();
 
-  // Verify sequence ownership
-  const { data: sequence } = await supabase
-    .from("sequences")
-    .select("id, steps, status")
-    .eq("id", sequenceId)
+  const { data: conversation } = await supabase
+    .from("conversations")
+    .select("id")
     .eq("workspace_id", workspace.id)
-    .single();
+    .eq("contact_id", contactId)
+    .eq("channel_id", channelId)
+    .limit(1)
+    .maybeSingle();
+  if (!conversation) return { error: "This contact has no conversation on that channel" };
 
-  if (!sequence) return { error: "Sequence not found" };
-  if (sequence.status !== "active") return { error: "Sequence is not active" };
-
-  const steps = (sequence.steps as unknown as SequenceStep[]) || [];
-  if (steps.length === 0) return { error: "Sequence has no steps" };
-
-  // Calculate next_step_at based on first step
-  let nextStepAt: string;
-  const firstStep = steps[0];
-  if (firstStep.type === "delay" && firstStep.delayMinutes) {
-    nextStepAt = new Date(
-      Date.now() + firstStep.delayMinutes * 60 * 1000
-    ).toISOString();
-  } else {
-    // Message step: execute now
-    nextStepAt = new Date().toISOString();
-  }
-
-  const { data, error } = await supabase
-    .from("sequence_enrollments")
-    .insert({
-      sequence_id: sequenceId,
-      contact_id: contactId,
-      channel_id: channelId,
-      next_step_at: nextStepAt,
-    })
-    .select()
-    .single();
-
-  if (error) {
-    if (error.code === "23505") {
-      return { error: "Contact is already enrolled in this sequence" };
-    }
-    return { error: error.message };
-  }
+  const result = await enrollInSequence(supabase, {
+    workspaceId: workspace.id,
+    sequenceId,
+    contactId,
+    channelId,
+  });
+  if (!result.enrolled) return { error: result.reason ?? "Could not enroll the contact" };
 
   revalidatePath(`/dashboard/sequences/${sequenceId}`);
-  return { ok: true, enrollment: data };
+  return { ok: true };
 }
 
 export async function cancelEnrollment(enrollmentId: string) {

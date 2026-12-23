@@ -11,9 +11,9 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Zernio } from "./zernio-client";
 import { messagePreview } from "@/lib/message-preview";
 
-/** Cap per channel: 4 pages x 50 conversations. */
-const MAX_PAGES_PER_CHANNEL = 4;
 const PAGE_SIZE = 50;
+/** Stop starting new pages after this long so a sync request can still answer. */
+const DEFAULT_BUDGET_MS = 40_000;
 
 export interface BackfillChannel {
   id: string;
@@ -91,12 +91,23 @@ export async function upsertContactForSender({
 
   if (!newContact) return null;
 
-  await supabase.from("contact_channels").insert({
+  const { error: linkError } = await supabase.from("contact_channels").insert({
     contact_id: newContact.id,
     channel_id: channel.id,
     platform_sender_id: senderId,
     platform_username: senderUsername ?? null,
   });
+  if (linkError?.code === "23505") {
+    // Two first messages at once: the other one linked this sender already.
+    await supabase.from("contacts").delete().eq("id", newContact.id);
+    const { data: winner } = await supabase
+      .from("contact_channels")
+      .select("contact_id")
+      .eq("channel_id", channel.id)
+      .eq("platform_sender_id", senderId)
+      .single();
+    return winner ? { contactId: winner.contact_id, existed: true } : null;
+  }
 
   await supabase.from("analytics_events").insert({
     workspace_id: channel.workspace_id,
@@ -121,17 +132,23 @@ export async function backfillInboxConversations({
   zernio,
   workspaceId,
   channels,
+  budgetMs = DEFAULT_BUDGET_MS,
 }: {
   supabase: SupabaseClient;
   zernio: Zernio;
   workspaceId: string;
   channels: BackfillChannel[];
-}): Promise<{ imported: number }> {
+  budgetMs?: number;
+}): Promise<{ imported: number; complete: boolean }> {
   let imported = 0;
+  let complete = true;
+  const deadline = Date.now() + budgetMs;
 
   for (const channel of channels) {
     try {
-      imported += await backfillChannel({ supabase, zernio, workspaceId, channel });
+      const result = await backfillChannel({ supabase, zernio, workspaceId, channel, deadline });
+      imported += result.imported;
+      complete &&= result.complete;
     } catch (err) {
       console.error(
         `[inbox-sync] backfill failed for channel ${channel.id} (${channel.platform}):`,
@@ -140,7 +157,7 @@ export async function backfillInboxConversations({
     }
   }
 
-  return { imported };
+  return { imported, complete };
 }
 
 async function backfillChannel({
@@ -148,28 +165,21 @@ async function backfillChannel({
   zernio,
   workspaceId,
   channel,
+  deadline,
 }: {
   supabase: SupabaseClient;
   zernio: Zernio;
   workspaceId: string;
   channel: BackfillChannel;
-}): Promise<number> {
-  const { data: existingRows } = await supabase
-    .from("conversations")
-    .select("late_conversation_id")
-    .eq("channel_id", channel.id);
-
-  const known = new Set(
-    (existingRows ?? [])
-      .map((r: { late_conversation_id: string | null }) => r.late_conversation_id)
-      .filter(Boolean)
-  );
+  deadline: number;
+}): Promise<{ imported: number; complete: boolean }> {
 
   let imported = 0;
   let cursor: string | undefined;
   const seenParticipants = new Set<string>();
 
-  for (let page = 0; page < MAX_PAGES_PER_CHANNEL; page++) {
+  for (;;) {
+    if (Date.now() > deadline) return { imported, complete: false };
     const res = await zernio.messages.listInboxConversations({
       query: {
         accountId: channel.late_account_id,
@@ -180,6 +190,11 @@ async function backfillChannel({
     });
 
     const conversations = (res.data?.data ?? []) as ZernioInboxConversation[];
+    const known = await knownConversationIds(
+      supabase,
+      channel.id,
+      conversations.flatMap((c) => (c.id ? [c.id] : []))
+    );
 
     for (const conv of conversations) {
       if (!conv.id || !conv.participantId) continue;
@@ -200,7 +215,23 @@ async function backfillChannel({
     cursor = pagination.nextCursor;
   }
 
-  return imported;
+  return { imported, complete: true };
+}
+
+async function knownConversationIds(
+  supabase: SupabaseClient,
+  channelId: string,
+  ids: string[]
+): Promise<Set<string>> {
+  if (ids.length === 0) return new Set();
+  const { data } = await supabase
+    .from("conversations")
+    .select("late_conversation_id")
+    .eq("channel_id", channelId)
+    .in("late_conversation_id", ids);
+  return new Set(
+    ((data ?? []) as Array<{ late_conversation_id: string }>).map((r) => r.late_conversation_id)
+  );
 }
 
 async function importConversation({

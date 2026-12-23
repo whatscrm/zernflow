@@ -1,3 +1,4 @@
+import { fetchAll } from "@/lib/fetch-all";
 import { getWorkspace } from "@/lib/workspace";
 import { AnalyticsView } from "./analytics-view";
 
@@ -44,41 +45,53 @@ export default async function AnalyticsPage() {
       .eq("event_type", "message_failed")
       .gte("created_at", thirtyDaysAgo)
       .lte("created_at", now),
-    supabase
+    fetchAll(() =>
+        supabase
       .from("analytics_events")
       .select("flow_id")
       .eq("workspace_id", workspace.id)
       .eq("event_type", "flow_started")
       .gte("created_at", thirtyDaysAgo)
       .lte("created_at", now)
-      .not("flow_id", "is", null),
-    supabase
+      .not("flow_id", "is", null)
+        .order("id")
+      ),
+    fetchAll(() =>
+        supabase
       .from("analytics_events")
       .select("flow_id")
       .eq("workspace_id", workspace.id)
       .eq("event_type", "flow_completed")
       .gte("created_at", thirtyDaysAgo)
       .lte("created_at", now)
-      .not("flow_id", "is", null),
+      .not("flow_id", "is", null)
+        .order("id")
+      ),
     supabase
       .from("flows")
       .select("id, name")
       .eq("workspace_id", workspace.id),
-    supabase
+    fetchAll(() =>
+        supabase
       .from("contacts")
       .select("created_at")
       .eq("workspace_id", workspace.id)
       .gte("created_at", thirtyDaysAgo)
       .lte("created_at", now)
-      .order("created_at"),
-    supabase
+      .order("created_at")
+        .order("id")
+      ),
+    fetchAll(() =>
+        supabase
       .from("analytics_events")
       .select("event_type, created_at")
       .eq("workspace_id", workspace.id)
       .in("event_type", ["message_sent", "message_failed"])
       .gte("created_at", thirtyDaysAgo)
       .lte("created_at", now)
-      .order("created_at"),
+      .order("created_at")
+        .order("id")
+      ),
   ]);
 
   // Build flow performance data

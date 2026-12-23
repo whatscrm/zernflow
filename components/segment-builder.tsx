@@ -221,7 +221,7 @@ function FilterRuleRow({
               value={rule.value.split("::")[0] || ""}
               onChange={(e) => {
                 const fieldSlug = e.target.value;
-                const existingVal = rule.value.split("::")[1] || "";
+                const existingVal = rule.value.split("::").slice(1).join("::");
                 onChange({ ...rule, value: `${fieldSlug}::${existingVal}` });
               }}
               className="rounded-lg border border-input bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
@@ -236,7 +236,7 @@ function FilterRuleRow({
             <input
               type="text"
               placeholder="Value..."
-              value={rule.value.split("::")[1] || ""}
+              value={rule.value.split("::").slice(1).join("::")}
               onChange={(e) => {
                 const fieldSlug = rule.value.split("::")[0] || "";
                 onChange({ ...rule, value: `${fieldSlug}::${e.target.value}` });

@@ -12,6 +12,7 @@ export default async function BroadcastsPage() {
 
   return (
     <BroadcastsView
+      key={workspace.id}
       broadcasts={broadcasts ?? []}
       workspaceId={workspace.id}
     />

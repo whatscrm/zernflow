@@ -23,15 +23,19 @@ export default async function SequenceDetailPage({
     notFound();
   }
 
-  const { data: enrollments } = await supabase
+  // Active contacts first ("active" sorts before "cancelled" and "completed")
+  const { data: enrollments, count } = await supabase
     .from("sequence_enrollments")
-    .select("*, contacts(display_name, email)")
+    .select("*, contacts(display_name, email)", { count: "exact" })
     .eq("sequence_id", sequenceId)
-    .order("enrolled_at", { ascending: false });
+    .order("status")
+    .order("enrolled_at", { ascending: false })
+    .limit(200);
 
   return (
     <div className="flex h-full flex-col">
       <SequenceEditor
+        key={sequence.id}
         sequence={{
           id: sequence.id,
           name: sequence.name,
@@ -42,6 +46,9 @@ export default async function SequenceDetailPage({
       />
       <div className="border-t border-border">
         <EnrollmentList
+          total={count ?? 0}
+          stepCount={((sequence.steps as unknown as SequenceStep[]) || []).length}
+          sequenceStatus={sequence.status as "draft" | "active" | "paused"}
           enrollments={
             (enrollments ?? []).map((e) => ({
               id: e.id,
@@ -51,6 +58,8 @@ export default async function SequenceDetailPage({
                 (e.contacts as { display_name: string | null; email: string | null } | null)
                   ?.email ||
                 "Unknown",
+              contactId: e.contact_id,
+              nextStepAt: e.next_step_at,
               currentStepIndex: e.current_step_index,
               status: e.status as "active" | "completed" | "cancelled",
               enrolledAt: e.enrolled_at,

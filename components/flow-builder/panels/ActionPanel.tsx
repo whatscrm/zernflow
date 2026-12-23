@@ -1,15 +1,24 @@
 "use client";
 
-import { useCallback } from "react";
+import { useContext } from "react";
 import { Plus, X } from "lucide-react";
 import { cn } from "@/lib/utils";
-import type { NodeType } from "@/lib/types/database";
-import { EnrollSequencePanel } from "./EnrollSequencePanel";
+import { slugify } from "@/lib/flow-engine/graph";
+import { splitPaths } from "../graph-utils";
+import { EnrollSequencePanel, RowSelect } from "./EnrollSequencePanel";
+import {
+  DurationInput,
+  Field,
+  InfoBox,
+  SuggestInput,
+  Toggle,
+  VariableTextarea,
+  inputClass,
+} from "./fields";
+import { FlowContext, useBuilderRows } from "./use-builder-rows";
 
 interface ActionPanelData {
-  actionType?: NodeType;
   tagName?: string;
-  action?: "add" | "remove";
   fieldSlug?: string;
   value?: string;
   method?: string;
@@ -20,49 +29,69 @@ interface ActionPanelData {
   flowId?: string;
   returnAfter?: boolean;
   message?: string;
-  paths?: Array<{ name: string; weight: number }>;
+  text?: string;
+  imageUrl?: string;
   timeout?: number;
   timeoutUnit?: string;
-  confirmed?: boolean;
-  sequenceId?: string;
+  question?: string;
+  answerType?: string;
+  saveTo?: string;
+  retryMessage?: string;
+  maxRetries?: number;
   [key: string]: unknown;
 }
 
-interface ActionPanelProps {
-  data: Record<string, unknown>;
-  onChange: (data: Record<string, unknown>) => void;
-}
-
-interface ActionSubPanelProps {
+interface SubPanelProps {
   data: ActionPanelData;
   onChange: (data: Record<string, unknown>) => void;
+  variables: string[];
 }
 
-export function ActionPanel({ data: rawData, onChange }: ActionPanelProps) {
-  const data = rawData as ActionPanelData;
-  const actionType = data.actionType || "addTag";
-
+export function ActionPanel({
+  actionType,
+  ...props
+}: {
+  actionType: string;
+  data: Record<string, unknown>;
+  onChange: (data: Record<string, unknown>) => void;
+  variables: string[];
+}) {
   switch (actionType) {
     case "addTag":
     case "removeTag":
-      return <TagConfig data={data} onChange={onChange} />;
+      return <TagConfig {...props} isAdd={actionType === "addTag"} />;
     case "setCustomField":
-      return <SetFieldConfig data={data} onChange={onChange} />;
+      return <SetFieldConfig {...props} />;
+    case "askQuestion":
+      return <AskQuestionConfig {...props} />;
     case "httpRequest":
-      return <HttpRequestConfig data={data} onChange={onChange} />;
+      return <HttpRequestConfig {...props} />;
     case "goToFlow":
-      return <GoToFlowConfig data={data} onChange={onChange} />;
+      return <GoToFlowConfig {...props} />;
     case "subscribe":
+      return (
+        <InfoBox title="Subscribe Contact">
+          The contact will receive broadcasts and sequences again.
+        </InfoBox>
+      );
     case "unsubscribe":
-      return <SubscribeConfig data={data} onChange={onChange} />;
+      return (
+        <InfoBox title="Unsubscribe Contact">
+          The contact stops receiving broadcasts, sequences and automatic replies they did not ask
+          for.
+        </InfoBox>
+      );
     case "humanTakeover":
-      return <HumanTakeoverConfig data={data} onChange={onChange} />;
+      return <HumanTakeoverConfig {...props} />;
+    case "commentReply":
+    case "privateReply":
+      return <CommentReplyConfig {...props} isPrivate={actionType === "privateReply"} />;
     case "abSplit":
-      return <ABSplitConfig data={data} onChange={onChange} />;
+      return <ABSplitConfig {...props} />;
     case "smartDelay":
-      return <SmartDelayConfig data={data} onChange={onChange} />;
+      return <SmartDelayConfig {...props} />;
     case "enrollSequence":
-      return <EnrollSequencePanel data={rawData} onChange={onChange} />;
+      return <EnrollSequencePanel {...props} />;
     default:
       return (
         <p className="text-sm text-muted-foreground">
@@ -72,103 +101,168 @@ export function ActionPanel({ data: rawData, onChange }: ActionPanelProps) {
   }
 }
 
-/* ───────── Tag Config ───────── */
-function TagConfig({ data, onChange }: ActionSubPanelProps) {
-  const isAdd = data.actionType === "addTag";
-
+function TagConfig({ data, onChange, isAdd }: SubPanelProps & { isAdd: boolean }) {
+  const { rows: tags } = useBuilderRows("tags");
   return (
-    <div className="space-y-4">
-      <div>
-        <label className="mb-2 block text-xs font-semibold text-foreground">
-          Tag Name
-        </label>
-        <input
-          type="text"
-          value={data.tagName || ""}
-          onChange={(e) => onChange({ ...data, tagName: e.target.value })}
-          placeholder="Enter tag name..."
-          className="w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground/60 focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
-        />
-        <p className="mt-1.5 text-xs text-muted-foreground">
-          {isAdd
-            ? "This tag will be added to the contact when they reach this step."
-            : "This tag will be removed from the contact when they reach this step."}
-        </p>
-      </div>
-    </div>
+    <Field
+      label="Tag Name"
+      hint={
+        isAdd
+          ? "Added to the contact at this step. A new tag is created automatically."
+          : "Removed from the contact at this step."
+      }
+    >
+      <SuggestInput
+        value={data.tagName || ""}
+        onChange={(tagName) => onChange({ ...data, tagName })}
+        suggestions={tags.map((t) => t.name ?? "")}
+        placeholder="Enter tag name..."
+      />
+    </Field>
   );
 }
 
-/* ───────── Set Custom Field Config ───────── */
-function SetFieldConfig({ data, onChange }: ActionSubPanelProps) {
+function FieldNameInput({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const { rows: fields } = useBuilderRows("custom_field_definitions");
+  return (
+    <SuggestInput
+      value={value}
+      onChange={onChange}
+      suggestions={fields.map((f) => f.slug ?? "")}
+      placeholder="e.g. favorite_color"
+    />
+  );
+}
+
+const fieldHint = (name: string | undefined) =>
+  slugify(name ?? "")
+    ? `Later steps read it as {{${slugify(name!)}}}. A new field is created automatically.`
+    : "Pick a custom field or type a new name.";
+
+function SetFieldConfig({ data, onChange, variables }: SubPanelProps) {
   return (
     <div className="space-y-4">
-      <div>
-        <label className="mb-2 block text-xs font-semibold text-foreground">
-          Field Name (slug)
-        </label>
-        <input
-          type="text"
+      <Field label="Field Name" hint={fieldHint(data.fieldSlug)}>
+        <FieldNameInput
           value={data.fieldSlug || ""}
-          onChange={(e) => onChange({ ...data, fieldSlug: e.target.value })}
-          placeholder="e.g. favorite_color"
-          className="w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground/60 focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
+          onChange={(fieldSlug) => onChange({ ...data, fieldSlug })}
         />
-      </div>
-      <div>
-        <label className="mb-2 block text-xs font-semibold text-foreground">
-          Value
-        </label>
-        <input
-          type="text"
+      </Field>
+      <Field label="Value">
+        <VariableTextarea
           value={data.value || ""}
-          onChange={(e) => onChange({ ...data, value: e.target.value })}
+          onChange={(value) => onChange({ ...data, value })}
+          variables={variables}
           placeholder="Value or {{variable}}"
-          className="w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground/60 focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
+          rows={2}
         />
-        <p className="mt-1.5 text-[11px] text-muted-foreground/60">
-          Use {"{{variable}}"} for dynamic values
-        </p>
-      </div>
+      </Field>
     </div>
   );
 }
 
-/* ───────── HTTP Request Config ───────── */
-function HttpRequestConfig({ data, onChange }: ActionSubPanelProps) {
+function AskQuestionConfig({ data, onChange, variables }: SubPanelProps) {
+  const type = data.answerType || "text";
+  return (
+    <div className="space-y-4">
+      <Field label="Question" hint="The flow waits here until the contact answers.">
+        <VariableTextarea
+          value={data.question || ""}
+          onChange={(question) => onChange({ ...data, question })}
+          variables={variables}
+          placeholder="What's your email address?"
+        />
+      </Field>
+      <Field label="Answer must be">
+        <select
+          value={type}
+          onChange={(e) => onChange({ ...data, answerType: e.target.value })}
+          className={inputClass}
+        >
+          <option value="text">Any text</option>
+          <option value="email">An email address</option>
+          <option value="phone">A phone number</option>
+          <option value="number">A number</option>
+        </select>
+      </Field>
+      <Field label="Save answer to field (optional)" hint={fieldHint(data.saveTo)}>
+        <FieldNameInput
+          value={data.saveTo || ""}
+          onChange={(saveTo) => onChange({ ...data, saveTo })}
+        />
+      </Field>
+      {type !== "text" && (
+        <>
+          <Field label="If the answer is not valid, send">
+            <textarea
+              value={data.retryMessage || ""}
+              onChange={(e) => onChange({ ...data, retryMessage: e.target.value })}
+              placeholder="Leave empty to repeat the question"
+              rows={2}
+              className={cn(inputClass, "resize-y")}
+            />
+          </Field>
+          <Field label="Ask again at most">
+            <select
+              value={data.maxRetries ?? 2}
+              onChange={(e) => onChange({ ...data, maxRetries: Number(e.target.value) })}
+              className={inputClass}
+            >
+              {[0, 1, 2, 3, 5].map((n) => (
+                <option key={n} value={n}>
+                  {n === 0 ? "Don't ask again" : n === 1 ? "1 time" : `${n} times`}
+                </option>
+              ))}
+            </select>
+          </Field>
+        </>
+      )}
+      <Field
+        label="Stop waiting after"
+        hint={'Then, or after too many invalid answers, the "No (valid) answer" path runs. If it isn\'t connected, the flow ends.'}
+      >
+        <DurationInput
+          amount={data.timeout}
+          unit={data.timeoutUnit || "hours"}
+          onChange={(timeout, timeoutUnit) => onChange({ ...data, timeout, timeoutUnit })}
+        />
+      </Field>
+    </div>
+  );
+}
+
+function HttpRequestConfig({ data, onChange }: SubPanelProps) {
   const headers = data.headers || {};
   const headerEntries = Object.entries(headers);
 
-  const addHeader = useCallback(() => {
+  const addHeader = () => {
+    if ("" in headers) return;
     onChange({ ...data, headers: { ...headers, "": "" } });
-  }, [data, headers, onChange]);
+  };
 
-  const updateHeaderKey = useCallback(
-    (oldKey: string, newKey: string) => {
+  const updateHeaderKey = (oldKey: string, newKey: string) => {
       const newHeaders: Record<string, string> = {};
       for (const [k, v] of Object.entries(headers)) {
         newHeaders[k === oldKey ? newKey : k] = v;
       }
       onChange({ ...data, headers: newHeaders });
-    },
-    [data, headers, onChange]
-  );
+    };
 
-  const updateHeaderValue = useCallback(
-    (key: string, value: string) => {
+  const updateHeaderValue = (key: string, value: string) => {
       onChange({ ...data, headers: { ...headers, [key]: value } });
-    },
-    [data, headers, onChange]
-  );
+    };
 
-  const removeHeader = useCallback(
-    (key: string) => {
+  const removeHeader = (key: string) => {
       const newHeaders = { ...headers };
       delete newHeaders[key];
       onChange({ ...data, headers: Object.keys(newHeaders).length > 0 ? newHeaders : undefined });
-    },
-    [data, headers, onChange]
-  );
+    };
 
   return (
     <div className="space-y-4">
@@ -186,14 +280,15 @@ function HttpRequestConfig({ data, onChange }: ActionSubPanelProps) {
             <option value="GET">GET</option>
             <option value="POST">POST</option>
             <option value="PUT">PUT</option>
+            <option value="PATCH">PATCH</option>
             <option value="DELETE">DELETE</option>
           </select>
           <input
-            type="url"
+            type="text"
             value={data.url || ""}
             onChange={(e) => onChange({ ...data, url: e.target.value })}
             placeholder="https://api.example.com/webhook"
-            className="flex-1 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground/60 focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
+            className="min-w-0 flex-1 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground/60 focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
           />
         </div>
       </div>
@@ -218,14 +313,14 @@ function HttpRequestConfig({ data, onChange }: ActionSubPanelProps) {
               value={key}
               onChange={(e) => updateHeaderKey(key, e.target.value)}
               placeholder="Key"
-              className="flex-1 rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
+              className="min-w-0 flex-1 rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
             />
             <input
               type="text"
               value={value}
               onChange={(e) => updateHeaderValue(key, e.target.value)}
               placeholder="Value"
-              className="flex-1 rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
+              className="min-w-0 flex-1 rounded border border-border bg-card px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
             />
             <button
               type="button"
@@ -239,7 +334,7 @@ function HttpRequestConfig({ data, onChange }: ActionSubPanelProps) {
       </div>
 
       {/* Body */}
-      {(data.method === "POST" || data.method === "PUT") && (
+      {(data.method ?? "GET") !== "GET" && (
         <div>
           <label className="mb-2 block text-xs font-semibold text-foreground">
             Request Body (JSON)
@@ -262,158 +357,40 @@ function HttpRequestConfig({ data, onChange }: ActionSubPanelProps) {
         <input
           type="text"
           value={data.responseVariable || ""}
-          onChange={(e) => onChange({ ...data, responseVariable: e.target.value })}
+          onChange={(e) => onChange({ ...data, responseVariable: e.target.value.trim() })}
           placeholder="e.g. api_response"
           className="w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground/60 focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
         />
         <p className="mt-1.5 text-xs text-muted-foreground">
-          Optional. Store the response body in a variable for later use.
+          Optional. Later steps read it as {"{{name.field}}"}. The status code is always in{" "}
+          {"{{http_status}}"} (0 when the request failed).
         </p>
       </div>
     </div>
   );
 }
 
-/* ───────── Go To Flow Config ───────── */
-function GoToFlowConfig({ data, onChange }: ActionSubPanelProps) {
-  return (
-    <div className="space-y-4">
-      <div>
-        <label className="mb-2 block text-xs font-semibold text-foreground">
-          Target Flow ID
-        </label>
-        <input
-          type="text"
-          value={data.flowId || ""}
-          onChange={(e) => onChange({ ...data, flowId: e.target.value })}
-          placeholder="Enter flow ID..."
-          className="w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground/60 focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
-        />
-        <p className="mt-1.5 text-xs text-muted-foreground">
-          The contact will be redirected to this flow.
-        </p>
-      </div>
-
-      <div className="flex items-center gap-3">
-        <label className="relative inline-flex cursor-pointer items-center">
-          <input
-            type="checkbox"
-            checked={data.returnAfter || false}
-            onChange={(e) => onChange({ ...data, returnAfter: e.target.checked })}
-            className="peer sr-only"
-          />
-          <div className="peer h-5 w-9 rounded-full bg-muted after:absolute after:left-[2px] after:top-[2px] after:h-4 after:w-4 after:rounded-full after:bg-card after:transition-all peer-checked:bg-muted0 peer-checked:after:translate-x-full peer-focus:ring-2 peer-focus:ring-ring" />
-        </label>
-        <div>
-          <p className="text-sm font-medium text-foreground">Return after</p>
-          <p className="text-xs text-muted-foreground">
-            Come back to this flow after the target flow completes
-          </p>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/* ───────── Subscribe / Unsubscribe Config ───────── */
-function SubscribeConfig({ data, onChange }: ActionSubPanelProps) {
-  const isSubscribe = data.actionType === "subscribe";
-
-  return (
-    <div className="space-y-4">
-      <div className="rounded-lg border border-border bg-muted p-4">
-        <p className="text-sm font-medium text-foreground">
-          {isSubscribe ? "Subscribe Contact" : "Unsubscribe Contact"}
-        </p>
-        <p className="mt-1 text-xs text-muted-foreground">
-          {isSubscribe
-            ? "This will mark the contact as subscribed. They will receive broadcasts and automated messages."
-            : "This will mark the contact as unsubscribed. They will stop receiving broadcasts and most automated messages."}
-        </p>
-      </div>
-
-      <div className="flex items-center gap-3">
-        <label className="relative inline-flex cursor-pointer items-center">
-          <input
-            type="checkbox"
-            checked={data.confirmed || false}
-            onChange={(e) => onChange({ ...data, confirmed: e.target.checked })}
-            className="peer sr-only"
-          />
-          <div className="peer h-5 w-9 rounded-full bg-muted after:absolute after:left-[2px] after:top-[2px] after:h-4 after:w-4 after:rounded-full after:bg-card after:transition-all peer-checked:bg-muted0 peer-checked:after:translate-x-full peer-focus:ring-2 peer-focus:ring-ring" />
-        </label>
-        <div>
-          <p className="text-sm font-medium text-foreground">I confirm this action</p>
-          <p className="text-xs text-muted-foreground">
-            This action will affect the contact&apos;s subscription status
-          </p>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/* ───────── Human Takeover Config ───────── */
-function HumanTakeoverConfig({ data, onChange }: ActionSubPanelProps) {
-  return (
-    <div className="space-y-4">
-      <div className="rounded-lg border border-border bg-muted p-4">
-        <p className="text-sm font-medium text-foreground">Hand off to a human agent</p>
-        <p className="mt-1 text-xs text-muted-foreground">
-          The flow will pause and the conversation will be marked for human takeover. Automation will stop until an agent resumes it.
-        </p>
-      </div>
-
-      <div>
-        <label className="mb-2 block text-xs font-semibold text-foreground">
-          Internal note (optional)
-        </label>
-        <textarea
-          value={data.message || ""}
-          onChange={(e) => onChange({ ...data, message: e.target.value })}
-          placeholder="Add context for the agent..."
-          rows={3}
-          className="w-full resize-none rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground/60 focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
-        />
-        <p className="mt-1.5 text-xs text-muted-foreground">
-          This message will be visible to agents as an internal note.
-        </p>
-      </div>
-    </div>
-  );
-}
-
-/* ───────── A/B Split Config ───────── */
-function ABSplitConfig({ data, onChange }: ActionSubPanelProps) {
-  const paths = data.paths || [
-    { name: "A", weight: 50 },
-    { name: "B", weight: 50 },
-  ];
+function ABSplitConfig({ data, onChange }: SubPanelProps) {
+  const paths = splitPaths(data);
 
   const totalWeight = paths.reduce((sum, p) => sum + p.weight, 0);
 
-  const updatePath = useCallback(
-    (index: number, updated: { name: string; weight: number }) => {
+  const updatePath = (index: number, updated: { name: string; weight: number }) => {
       const newPaths = [...paths];
       newPaths[index] = updated;
       onChange({ ...data, paths: newPaths });
-    },
-    [data, paths, onChange]
-  );
+    };
 
-  const addPath = useCallback(() => {
-    onChange({ ...data, paths: [...paths, { name: String.fromCharCode(65 + paths.length), weight: 0 }] });
-  }, [data, paths, onChange]);
+  const addPath = () => {
+    onChange({ ...data, paths: [...paths, { name: paths.length < 26 ? String.fromCharCode(65 + paths.length) : `Path ${paths.length + 1}`, weight: 0 }] });
+  };
 
-  const removePath = useCallback(
-    (index: number) => {
+  const removePath = (index: number) => {
       if (paths.length <= 2) return;
       onChange({ ...data, paths: paths.filter((_, i) => i !== index) });
-    },
-    [data, paths, onChange]
-  );
+    };
 
-  const distributeEvenly = useCallback(() => {
+  const distributeEvenly = () => {
     const evenWeight = Math.floor(100 / paths.length);
     const remainder = 100 - evenWeight * paths.length;
     const newPaths = paths.map((p, i) => ({
@@ -421,7 +398,7 @@ function ABSplitConfig({ data, onChange }: ActionSubPanelProps) {
       weight: evenWeight + (i === 0 ? remainder : 0),
     }));
     onChange({ ...data, paths: newPaths });
-  }, [data, paths, onChange]);
+  };
 
   return (
     <div className="space-y-4">
@@ -458,8 +435,8 @@ function ABSplitConfig({ data, onChange }: ActionSubPanelProps) {
           })}
         </div>
         {totalWeight !== 100 && (
-          <p className="mt-1 text-[11px] font-medium text-red-500">
-            Total is {totalWeight}% (should be 100%)
+          <p className="mt-1 text-[11px] text-muted-foreground">
+            The total is {totalWeight}, so contacts are shared out in proportion.
           </p>
         )}
       </div>
@@ -496,7 +473,7 @@ function ABSplitConfig({ data, onChange }: ActionSubPanelProps) {
                 onChange={(e) =>
                   updatePath(index, { ...path, weight: parseInt(e.target.value) })
                 }
-                className="flex-1 accent-muted-foreground"
+                className="min-w-0 flex-1 accent-muted-foreground"
               />
               <span className="w-10 text-right text-xs font-semibold text-foreground">
                 {path.weight}%
@@ -515,8 +492,7 @@ function ABSplitConfig({ data, onChange }: ActionSubPanelProps) {
         })}
       </div>
 
-      {paths.length < 5 && (
-        <button
+      <button
           type="button"
           onClick={addPath}
           className="flex w-full items-center justify-center gap-2 rounded-lg border-2 border-dashed border-border py-2 text-xs font-medium text-muted-foreground transition-colors hover:border-muted-foreground hover:text-muted-foreground"
@@ -524,50 +500,120 @@ function ABSplitConfig({ data, onChange }: ActionSubPanelProps) {
           <Plus className="h-3.5 w-3.5" />
           Add Path
         </button>
+    </div>
+  );
+}
+
+function GoToFlowConfig({ data, onChange }: SubPanelProps) {
+  const { flowId } = useContext(FlowContext);
+  return (
+    <div className="space-y-4">
+      <Field label="Target Flow" hint="Only published flows run.">
+        <RowSelect
+          table="flows"
+          noun="flow"
+          exclude={flowId}
+          value={data.flowId || ""}
+          onChange={(id, flowName) => onChange({ ...data, flowId: id, flowName })}
+        />
+      </Field>
+      <Toggle
+        checked={data.returnAfter || false}
+        onChange={(returnAfter) => onChange({ ...data, returnAfter })}
+        label="Return after"
+        description="Continue with the next step here once the other flow has finished"
+      />
+    </div>
+  );
+}
+
+function HumanTakeoverConfig({ data, onChange, variables }: SubPanelProps) {
+  return (
+    <div className="space-y-4">
+      <InfoBox title="Hand off to a human agent">
+        Automation stops for this conversation until a teammate resumes it in the inbox.
+      </InfoBox>
+      <Field
+        label="Internal note (optional)"
+        hint="Only your team sees this. To tell the customer, add a Send Message step before this one."
+      >
+        <VariableTextarea
+          value={data.message || ""}
+          onChange={(message) => onChange({ ...data, message })}
+          variables={variables}
+          placeholder="Add context for the agent..."
+        />
+      </Field>
+    </div>
+  );
+}
+
+function CommentReplyConfig({
+  data,
+  onChange,
+  variables,
+  isPrivate,
+}: SubPanelProps & { isPrivate: boolean }) {
+  return (
+    <div className="space-y-4">
+      <InfoBox title={isPrivate ? "Private Reply" : "Comment Reply"}>
+        {isPrivate
+          ? "Sends a DM to the person who commented. Instagram allows one per comment, within 7 days; after that they must answer first."
+          : "Posts a public reply under the comment."}{" "}
+        Works only in flows started by a comment.
+      </InfoBox>
+      <Field
+        label="Text"
+        hint={
+          isPrivate
+            ? undefined
+            : "Write one version per line; one is picked at random, so your replies don't all look the same."
+        }
+      >
+        <VariableTextarea
+          value={data.text || ""}
+          onChange={(text) => onChange({ ...data, text })}
+          variables={variables}
+          placeholder={
+            isPrivate ? "Hi {{commenter_name|there}}, here is the link..." : "Sent you a DM!\nCheck your inbox!"
+          }
+        />
+      </Field>
+      {isPrivate && (
+        <Field label="Image URL (optional)">
+          <input
+            type="text"
+            value={data.imageUrl || ""}
+            onChange={(e) => onChange({ ...data, imageUrl: e.target.value || undefined })}
+            placeholder="https://example.com/image.png"
+            className={inputClass}
+          />
+        </Field>
       )}
     </div>
   );
 }
 
-/* ───────── Smart Delay Config ───────── */
-function SmartDelayConfig({ data, onChange }: ActionSubPanelProps) {
+function SmartDelayConfig({ data, onChange }: SubPanelProps) {
   return (
     <div className="space-y-4">
-      <div className="rounded-lg border border-border bg-muted p-4">
-        <p className="text-sm font-medium text-foreground">Smart Delay</p>
-        <p className="mt-1 text-xs text-muted-foreground">
-          Pause the flow and wait for a user response. If no response is received within the timeout, continue to the next step.
-        </p>
-      </div>
-
-      <div>
-        <label className="mb-2 block text-xs font-semibold text-foreground">
-          Timeout
-        </label>
-        <div className="flex gap-2">
-          <input
-            type="number"
-            min={1}
-            value={data.timeout || 30}
-            onChange={(e) =>
-              onChange({ ...data, timeout: Math.max(1, parseInt(e.target.value) || 1) })
-            }
-            className="w-24 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
-          />
-          <select
-            value={data.timeoutUnit || "minutes"}
-            onChange={(e) => onChange({ ...data, timeoutUnit: e.target.value })}
-            className="flex-1 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground focus:border-ring focus:outline-none focus:ring-1 focus:ring-ring"
-          >
-            <option value="minutes">Minutes</option>
-            <option value="hours">Hours</option>
-            <option value="days">Days</option>
-          </select>
-        </div>
-        <p className="mt-1.5 text-xs text-muted-foreground">
-          If the user does not respond within this time, the flow will continue.
-        </p>
-      </div>
+      <InfoBox title="Smart Delay">
+        Waits for the contact to reply. A reply follows the &ldquo;Replied&rdquo; path.
+      </InfoBox>
+      <Field
+        label="Stop waiting after"
+        hint={
+          data.timeout
+            ? 'Then the "No reply in time" path runs. If it isn\'t connected, the flow goes on along "Replied".'
+            : "Without a time limit the flow waits until they reply."
+        }
+      >
+        <DurationInput
+          amount={data.timeout}
+          unit={data.timeoutUnit || "hours"}
+          onChange={(timeout, timeoutUnit) => onChange({ ...data, timeout, timeoutUnit })}
+        />
+      </Field>
     </div>
   );
 }

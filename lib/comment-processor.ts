@@ -1,7 +1,10 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database, Json } from "@/lib/types/database";
 import { executeFlow } from "@/lib/flow-engine/engine";
-import { createZernioClient } from "@/lib/zernio-client";
+import { matchCommentTrigger, triggerConfig } from "@/lib/flow-engine/trigger-matcher";
+import { interpolate } from "@/lib/flow-engine/variables";
+import { pickVariant, replyToComment } from "@/lib/outbound";
+import { upsertContactForSender } from "@/lib/inbox-sync";
 
 type Channel = Database["public"]["Tables"]["channels"]["Row"];
 type Trigger = Database["public"]["Tables"]["triggers"]["Row"];
@@ -9,49 +12,14 @@ type Trigger = Database["public"]["Tables"]["triggers"]["Row"];
 export interface IncomingComment {
   id: string;
   postId: string;
+  platformPostId?: string;
   text: string;
   author: { id?: string; name?: string; username?: string };
+  isReply?: boolean;
 }
 
-export type CommentForMatching = Pick<IncomingComment, "postId"> & { text: string };
-
-interface CommentKeywordConfig {
-  keywords?: Array<{
-    value: string;
-    matchType?: "exact" | "contains" | "startsWith";
-  }>;
-  postIds?: string[];
-  replyText?: string;
-}
-
-/**
- * Returns the first trigger whose keywords match the comment text, honoring
- * per-keyword matchType and optional postIds scoping. Triggers are checked in
- * array order — callers pass them pre-sorted by priority.
- */
-export function matchCommentTrigger(
-  triggers: Trigger[],
-  comment: CommentForMatching,
-): Trigger | null {
-  const text = comment.text.toLowerCase().trim();
-  if (!text) return null;
-
-  for (const trigger of triggers) {
-    const config = trigger.config as unknown as CommentKeywordConfig;
-    if (!config.keywords?.length) continue;
-    if (config.postIds?.length && !config.postIds.includes(comment.postId)) continue;
-
-    for (const kw of config.keywords) {
-      const keyword = kw.value.toLowerCase();
-      const matchType = kw.matchType || "contains";
-      if (matchType === "exact" && text === keyword) return trigger;
-      if (matchType === "contains" && text.includes(keyword)) return trigger;
-      if (matchType === "startsWith" && text.startsWith(keyword)) return trigger;
-    }
-  }
-
-  return null;
-}
+/** Someone commenting again on the same post does not get the same DM again this soon. */
+const REPEAT_WINDOW_MS = 24 * 3_600_000;
 
 export async function getActiveCommentTriggers(
   supabase: SupabaseClient<Database>,
@@ -74,17 +42,15 @@ export async function getActiveCommentTriggers(
 
 export interface ProcessCommentResult {
   matched: boolean;
-  skipped?: "already_processed";
+  skipped?: "already_processed" | "repeat_comment";
   triggerId?: string;
   error?: string;
 }
 
 /**
- * Process one inbound comment against the channel's comment_keyword triggers:
- * upsert the contact, optionally post the configured public reply, and execute
- * the flow (which sends the DM via its privateReply node using the comment_id
- * and post_id variables set here). Idempotent across webhook redeliveries via
- * the (channel_id, platform_comment_id) unique log row.
+ * Process one inbound comment: match a comment trigger, send the flow's DM, then
+ * post the public reply. Idempotent across webhook redeliveries via the
+ * (channel_id, platform_comment_id) unique log row, which is claimed up front.
  */
 export async function processComment({
   supabase,
@@ -95,191 +61,173 @@ export async function processComment({
   channel: Channel;
   comment: IncomingComment;
 }): Promise<ProcessCommentResult> {
-  const { data: alreadyLogged } = await supabase
+  const { data: claimed, error: claimError } = await supabase
     .from("comment_logs")
-    .select("id")
-    .eq("channel_id", channel.id)
-    .eq("platform_comment_id", comment.id)
-    .maybeSingle();
-
-  if (alreadyLogged) return { matched: false, skipped: "already_processed" };
+    .upsert(logRow(channel, comment, null), {
+      onConflict: "channel_id,platform_comment_id",
+      ignoreDuplicates: true,
+    })
+    .select("id");
+  if (claimError) throw new Error(`comment could not be logged: ${claimError.message}`);
+  if (!claimed?.length) return { matched: false, skipped: "already_processed" };
 
   const triggers = await getActiveCommentTriggers(supabase, {
     channelId: channel.id,
     workspaceId: channel.workspace_id,
   });
-  const matchedTrigger = matchCommentTrigger(triggers, comment);
+  const trigger = matchCommentTrigger(triggers, comment);
+  if (!trigger) return { matched: false };
 
-  if (!matchedTrigger) {
-    await logComment({ supabase, channel, comment, triggerId: null });
-    return { matched: false };
+  if (await alreadyAnswered(supabase, channel, comment, trigger.id)) {
+    await logComment({
+      supabase,
+      channel,
+      comment,
+      triggerId: trigger.id,
+      error: "Skipped: this person already got the DM for this post today",
+    });
+    return { matched: true, triggerId: trigger.id, skipped: "repeat_comment" };
   }
 
-  const config = matchedTrigger.config as unknown as CommentKeywordConfig;
-
+  let dmSent = false;
+  let replySent = false;
+  let error: string | undefined;
   try {
-    const senderId = comment.author.id || `comment_${comment.id}`;
-    const senderName =
-      comment.author.name || comment.author.username || "Unknown commenter";
-
-    let contactId: string;
-    const { data: existingContactChannel } = await supabase
-      .from("contact_channels")
-      .select("contact_id")
-      .eq("channel_id", channel.id)
-      .eq("platform_sender_id", senderId)
-      .maybeSingle();
-
-    if (existingContactChannel) {
-      contactId = existingContactChannel.contact_id;
-      await supabase
-        .from("contacts")
-        .update({ last_interaction_at: new Date().toISOString() })
-        .eq("id", contactId);
-    } else {
-      const { data: newContact } = await supabase
-        .from("contacts")
-        .insert({
-          workspace_id: channel.workspace_id,
-          display_name: senderName,
-          last_interaction_at: new Date().toISOString(),
-        })
-        .select("id")
-        .single();
-
-      if (!newContact) {
-        return { matched: true, triggerId: matchedTrigger.id, error: "Failed to create contact" };
-      }
-
-      contactId = newContact.id;
-
-      await supabase.from("contact_channels").insert({
-        contact_id: contactId,
-        channel_id: channel.id,
-        platform_sender_id: senderId,
-        platform_username: comment.author.username || null,
-      });
-
-      await supabase.from("analytics_events").insert({
-        workspace_id: channel.workspace_id,
-        contact_id: contactId,
-        event_type: "contact_created",
-      });
-    }
-
-    let replySent = false;
-    if (config.replyText) {
-      const { data: workspace } = await supabase
-        .from("workspaces")
-        .select("late_api_key_encrypted")
-        .eq("id", channel.workspace_id)
-        .single();
-
-      if (workspace?.late_api_key_encrypted) {
-        try {
-          const zernio = createZernioClient(workspace.late_api_key_encrypted);
-          await zernio.comments.replyToInboxPost({
-            path: { postId: comment.postId },
-            body: {
-              accountId: channel.late_account_id,
-              message: config.replyText,
-              commentId: comment.id,
-            },
-          });
-          replySent = true;
-        } catch (err) {
-          console.error("Failed to post comment reply:", err);
-        }
-      }
-    }
-
-    // Local conversation only — there is no Zernio DM conversation until the
-    // flow's privateReply node creates one, so late_conversation_id stays null
-    // and sendMessage nodes in comment flows are no-ops until the contact replies.
-    const { data: conversation } = await supabase
-      .from("conversations")
-      .upsert(
-        {
-          workspace_id: channel.workspace_id,
-          channel_id: channel.id,
-          contact_id: contactId,
-          platform: channel.platform,
-          status: "open",
-          last_message_at: new Date().toISOString(),
-          last_message_preview: `[Comment] ${comment.text.slice(0, 80)}`,
+    const { contactId, conversationId, name } = await saveCommenter(supabase, channel, comment);
+    const run = await executeFlow(
+      supabase,
+      {
+        triggerId: trigger.id,
+        flowId: trigger.flow_id,
+        entryNodeId: triggerConfig(trigger).nodeId,
+        channelId: channel.id,
+        contactId,
+        conversationId,
+        workspaceId: channel.workspace_id,
+        incomingMessage: { text: comment.text },
+        variables: {
+          comment_id: comment.id,
+          comment_text: comment.text,
+          commenter_name: name,
+          post_id: comment.postId,
         },
-        { onConflict: "channel_id,contact_id" },
-      )
-      .select("id")
-      .single();
+      },
+      { triggerType: trigger.type },
+    );
+    dmSent = run.sent > 0;
+    error = run.error;
 
-    let dmSent = false;
-    if (conversation) {
-      try {
-        await executeFlow(supabase, {
-          triggerId: matchedTrigger.id,
-          flowId: matchedTrigger.flow_id,
-          channelId: channel.id,
-          contactId,
-          conversationId: conversation.id,
-          workspaceId: channel.workspace_id,
-          lateAccountId: channel.late_account_id,
-          incomingMessage: {
-            text: comment.text,
-            sender: {
-              id: senderId,
-              name: comment.author.name,
-              username: comment.author.username,
-            },
-          },
-          variables: {
-            comment_id: comment.id,
-            comment_text: comment.text,
-            commenter_name: senderName,
-            post_id: comment.postId,
-          },
-        });
-        dmSent = true;
-      } catch (err) {
-        console.error("Failed to execute comment flow:", err);
-      }
+    // "Check your DMs" is only true once the DM went out.
+    const { replyText } = triggerConfig(trigger);
+    if (replyText?.trim() && (dmSent || !error)) {
+      replySent = await replyToComment(supabase, {
+        workspaceId: channel.workspace_id,
+        channelId: channel.id,
+        commentId: comment.id,
+        postId: comment.postId,
+        text: interpolate(pickVariant(replyText), {
+          commenter_name: name,
+          username: comment.author.username,
+          comment_text: comment.text,
+        }),
+      });
     }
 
     await supabase.from("analytics_events").insert({
       workspace_id: channel.workspace_id,
-      flow_id: matchedTrigger.flow_id,
+      flow_id: trigger.flow_id,
       contact_id: contactId,
       event_type: "comment_matched",
       metadata: {
-        triggerId: matchedTrigger.id,
+        triggerId: trigger.id,
         postId: comment.postId,
         commentId: comment.id,
         dmSent,
         replySent,
       } as unknown as Json,
     });
-
-    await logComment({
-      supabase,
-      channel,
-      comment,
-      triggerId: matchedTrigger.id,
-      dmSent,
-      replySent,
-    });
-
-    return { matched: true, triggerId: matchedTrigger.id };
   } catch (err) {
-    const errorMessage = err instanceof Error ? err.message : String(err);
-    await logComment({
-      supabase,
-      channel,
-      comment,
-      triggerId: matchedTrigger.id,
-      error: errorMessage,
-    });
-    return { matched: true, triggerId: matchedTrigger.id, error: errorMessage };
+    error = err instanceof Error ? err.message : String(err);
+    console.error("Failed to run comment flow:", error);
   }
+
+  await logComment({ supabase, channel, comment, triggerId: trigger.id, dmSent, replySent, error });
+  return { matched: true, triggerId: trigger.id, ...(error ? { error } : {}) };
+}
+
+async function alreadyAnswered(
+  supabase: SupabaseClient<Database>,
+  channel: Channel,
+  comment: IncomingComment,
+  triggerId: string,
+): Promise<boolean> {
+  if (!comment.author.id) return false;
+  const { count } = await supabase
+    .from("comment_logs")
+    .select("id", { count: "exact", head: true })
+    .eq("channel_id", channel.id)
+    .eq("post_id", comment.postId)
+    .eq("author_id", comment.author.id)
+    .eq("matched_trigger_id", triggerId)
+    .eq("dm_sent", true)
+    .gte("created_at", new Date(Date.now() - REPEAT_WINDOW_MS).toISOString());
+  return (count ?? 0) > 0;
+}
+
+async function saveCommenter(
+  supabase: SupabaseClient<Database>,
+  channel: Channel,
+  comment: IncomingComment,
+) {
+  const { author } = comment;
+  const name = author.name || author.username || "Unknown commenter";
+  const now = new Date().toISOString();
+  const contact = await upsertContactForSender({
+    supabase,
+    channel,
+    senderId: author.id || `comment_${comment.id}`,
+    senderName: name,
+    senderPicture: null,
+    senderUsername: author.username ?? null,
+    interactionAt: now,
+    // A comment does not open the 24h messaging window
+    stampExisting: false,
+  });
+  if (!contact) throw new Error("Failed to create contact");
+
+  // Zernio only has a DM conversation once the private reply is answered, so
+  // late_conversation_id is left alone here.
+  const { data: conversation, error } = await supabase
+    .from("conversations")
+    .upsert(
+      {
+        workspace_id: channel.workspace_id,
+        channel_id: channel.id,
+        contact_id: contact.contactId,
+        platform: channel.platform,
+        last_message_at: now,
+        last_message_preview: `[Comment] ${Array.from(comment.text).slice(0, 80).join("")}`,
+      },
+      { onConflict: "channel_id,contact_id" },
+    )
+    .select("id")
+    .single();
+  if (error || !conversation) throw new Error("Failed to save conversation");
+  return { contactId: contact.contactId, conversationId: conversation.id, name };
+}
+
+function logRow(channel: Channel, comment: IncomingComment, triggerId: string | null) {
+  return {
+    channel_id: channel.id,
+    workspace_id: channel.workspace_id,
+    post_id: comment.postId,
+    platform_comment_id: comment.id,
+    author_id: comment.author.id || null,
+    author_name: comment.author.name || null,
+    author_username: comment.author.username || null,
+    comment_text: comment.text,
+    matched_trigger_id: triggerId,
+  };
 }
 
 async function logComment({
@@ -301,15 +249,7 @@ async function logComment({
 }): Promise<void> {
   await supabase.from("comment_logs").upsert(
     {
-      channel_id: channel.id,
-      workspace_id: channel.workspace_id,
-      post_id: comment.postId,
-      platform_comment_id: comment.id,
-      author_id: comment.author.id || null,
-      author_name: comment.author.name || null,
-      author_username: comment.author.username || null,
-      comment_text: comment.text,
-      matched_trigger_id: triggerId,
+      ...logRow(channel, comment, triggerId),
       dm_sent: dmSent,
       reply_sent: replySent,
       ...(error ? { error } : {}),

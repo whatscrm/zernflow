@@ -22,8 +22,8 @@ export function CreateFlowButton() {
       });
 
       if (!res.ok) {
-        console.error("Failed to create flow");
-        alert("Failed to create flow. Please try again.");
+        const body = await res.json().catch(() => null);
+        alert(body?.error || "Failed to create flow. Please try again.");
         return;
       }
 

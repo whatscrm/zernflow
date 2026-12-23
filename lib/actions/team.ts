@@ -148,7 +148,7 @@ export async function acceptInvite(inviteId: string) {
   }
 
   // Verify the invite email matches the current user's email
-  if (invite.email !== user.email) {
+  if (invite.email.toLowerCase() !== user.email?.toLowerCase()) {
     return { error: "This invite was sent to a different email address" };
   }
 

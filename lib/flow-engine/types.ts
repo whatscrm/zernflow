@@ -1,4 +1,6 @@
 import type { NodeType, Platform } from "@/lib/types/database";
+import type { KeywordEntry } from "@/lib/keywords";
+import type { AnswerType, FlowCondition } from "./graph";
 
 export interface FlowNode {
   id: string;
@@ -31,60 +33,71 @@ export type NodeData =
   | CommentReplyNodeData
   | PrivateReplyNodeData
   | AiResponseNodeData
-  | EnrollSequenceNodeData;
+  | EnrollSequenceNodeData
+  | AskQuestionNodeData;
 
 export interface TriggerNodeData {
   triggerType: string;
-  keywords?: Array<{
-    value: string;
-    matchType: "exact" | "contains" | "startsWith";
-  }>;
+  keywords?: KeywordEntry[];
   payload?: string;
 }
 
-export interface SendMessageNodeData {
-  messages: Array<{
-    text?: string;
-    imageUrl?: string;
-    quickReplies?: Array<{ title: string; payload: string }>;
-    buttons?: Array<{
+export interface MessageButton {
+  /** Stable id behind the button's branch handle on the canvas. */
+  id?: string;
+  title: string;
+  type: "postback" | "url";
+  payload?: string;
+  url?: string;
+}
+
+export interface MessageItem {
+  text?: string;
+  /** Legacy image-only field, superseded by mediaUrl + mediaType. */
+  imageUrl?: string;
+  mediaUrl?: string;
+  mediaType?: "image" | "video" | "audio";
+  quickReplies?: Array<{ id?: string; title: string; payload: string }>;
+  buttons?: MessageButton[];
+  carousel?: {
+    elements: Array<{
+      imageUrl?: string;
       title: string;
-      type: "postback" | "url";
-      payload?: string;
-      url?: string;
+      subtitle?: string;
+      buttons?: MessageButton[];
     }>;
-    carousel?: {
-      elements: Array<{
-        imageUrl?: string;
-        title: string;
-        subtitle?: string;
-        buttons?: Array<{
-          type: "postback" | "url";
-          title: string;
-          payload?: string;
-          url?: string;
-        }>;
-      }>;
-    };
-  }>;
+  };
+}
+
+export interface SendMessageNodeData {
+  messages: MessageItem[];
 }
 
 export interface ConditionNodeData {
-  conditions: Array<{
-    field: string;
-    operator: "equals" | "not_equals" | "contains" | "exists" | "gt" | "lt";
-    value: string;
-  }>;
+  conditions: FlowCondition[];
   logic: "and" | "or";
 }
 
 export interface DelayNodeData {
   duration: number;
   unit: "seconds" | "minutes" | "hours" | "days";
+  /** Local time as typed in the panel, and the same moment in UTC. */
+  waitUntil?: string;
+  waitUntilUtc?: string;
+}
+
+export interface AskQuestionNodeData {
+  question: string;
+  answerType?: AnswerType;
+  /** Custom field the answer is saved to; also available as {{field}}. */
+  saveTo?: string;
+  retryMessage?: string;
+  maxRetries?: number;
+  timeout?: number;
+  timeoutUnit?: "minutes" | "hours" | "days";
 }
 
 export interface TagNodeData {
-  action: "add" | "remove";
   tagName: string;
 }
 
@@ -147,6 +160,11 @@ export interface AiResponseNodeData {
    * {{ai_response}} without double-sending. Defaults to true for back-compat.
    */
   sendDirectly?: boolean;
+  /** Facts for this node only, on top of the workspace knowledge. */
+  knowledge?: string;
+  /** Hand the chat to a person when the AI can't answer. Defaults to true. */
+  handoff?: boolean;
+  handoffMessage?: string;
 }
 
 export interface EnrollSequenceNodeData {
@@ -154,24 +172,40 @@ export interface EnrollSequenceNodeData {
   sequenceId: string;
 }
 
+export interface IncomingMessage {
+  text?: string;
+  postbackPayload?: string;
+  quickReplyPayload?: string;
+  callbackData?: string;
+  sender?: { id: string; name?: string; username?: string };
+  storyReply?: boolean;
+  storyMention?: boolean;
+  /** ref code of an ig.me / m.me link or ad the person came from */
+  ref?: string;
+}
+
 export interface FlowExecutionContext {
   triggerId: string;
   flowId: string;
+  /** Trigger node to start from; flows can have several. */
+  entryNodeId?: string;
   channelId: string;
   contactId: string;
   conversationId: string;
   workspaceId: string;
-  /** The Zernio API conversation ID (from conversations.late_conversation_id) */
-  lateConversationId?: string;
-  /** The Zernio API account ID (from channels.late_account_id) */
-  lateAccountId?: string;
-  incomingMessage: {
-    text?: string;
-    postbackPayload?: string;
-    quickReplyPayload?: string;
-    callbackData?: string;
-    sender?: { id: string; name?: string; username?: string };
-  };
-  variables?: Record<string, string>;
+  incomingMessage: IncomingMessage;
+  variables?: Record<string, unknown>;
   platform?: Platform;
+  /** Instagram tells us with each DM; undefined when unknown. */
+  isFollower?: boolean;
+}
+
+/** What a run did, so callers can report honestly. */
+export interface FlowRunResult {
+  /** False when the message was not used, so other triggers may still take it. */
+  handled: boolean;
+  sent: number;
+  failed: number;
+  /** Why automatic sending was refused or failed, if it was. */
+  error?: string;
 }

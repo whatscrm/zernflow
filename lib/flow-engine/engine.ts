@@ -1,1090 +1,1081 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database, Json } from "@/lib/types/database";
 import type {
-  FlowNode,
-  FlowEdge,
-  FlowExecutionContext,
-  SendMessageNodeData,
+  AiResponseNodeData,
+  ABSplitNodeData,
+  AskQuestionNodeData,
+  CommentReplyNodeData,
   ConditionNodeData,
   DelayNodeData,
-  TagNodeData,
-  SetFieldNodeData,
-  HttpRequestNodeData,
-  GoToFlowNodeData,
-  ABSplitNodeData,
-  CommentReplyNodeData,
-  PrivateReplyNodeData,
-  AiResponseNodeData,
   EnrollSequenceNodeData,
+  FlowEdge,
+  FlowExecutionContext,
+  FlowNode,
+  FlowRunResult,
+  GoToFlowNodeData,
+  HttpRequestNodeData,
+  HumanTakeoverNodeData,
+  MessageItem,
+  PrivateReplyNodeData,
+  SendMessageNodeData,
+  SetFieldNodeData,
+  SmartDelayNodeData,
+  TagNodeData,
 } from "./types";
-import { executeAiResponse } from "./nodes/ai-response";
-import { adaptMessage } from "./platform-adapter";
+import { generateAiResponse } from "./nodes/ai-response";
+import {
+  OPTION_PREFIX,
+  conditionHandles,
+  decodeOptionPayload,
+  durationMs,
+  encodeOptionPayload,
+  evaluateConditions,
+  findNextEdge,
+  hasContent,
+  hasEdgeFrom,
+  listOptions,
+  matchOption,
+  normalizeNodes,
+  optionHandle,
+  parseAnswer,
+  pickSplitPath,
+  slugify,
+} from "./graph";
+import {
+  firstNameOf,
+  interpolate,
+  interpolateDeep,
+  interpolateJson,
+  interpolateUrl,
+  type Variables,
+} from "./variables";
+import { pickVariant, replyToComment, sendMessage, type SendResult } from "@/lib/outbound";
+import { isWithinBusinessHours, type BusinessHours } from "@/lib/automation-state";
+import { requestHuman, stopActiveSessions } from "@/lib/conversation-control";
+import { enrollInSequence } from "@/lib/sequence-enrollment";
 import { createZernioClient } from "@/lib/zernio-client";
+import { safeFetch } from "@/lib/safe-fetch";
 
-export async function executeFlow(
-  supabase: SupabaseClient<Database>,
-  context: FlowExecutionContext
-) {
-  // Ensure variables always exists so nodes (aiResponse, httpRequest) can write
-  // outputs even when the trigger passed none (e.g. DM-triggered flows).
-  context.variables ??= {};
+type Client = SupabaseClient<Database>;
+type Session = Database["public"]["Tables"]["flow_sessions"]["Row"];
 
-  // Seed {{message}} from the incoming message text so the variable offered in
-  // the builder resolves in production, not just in the simulator (which seeds
-  // it itself). Guarded so cron resumes with an empty incomingMessage don't
-  // clobber a previously stored value.
-  if (context.incomingMessage.text) {
-    context.variables.message ??= context.incomingMessage.text;
+const MAX_STEPS = 50;
+/** Delays up to this long are waited out here, so they also work without a cron. */
+const INLINE_DELAY_MS = 10_000;
+/** After this long an unanswered question no longer claims the contact's next message. */
+const WAITING_MAX_AGE_MS = 7 * 86_400_000;
+
+// Thrown before resumeSession advances current_node_id, so callers may retry
+// without cancelling the session.
+export class FlowLoadError extends Error {}
+
+interface Graph {
+  flowId: string;
+  nodes: FlowNode[];
+  edges: FlowEdge[];
+}
+
+interface StackFrame {
+  flowId: string;
+  /** Go To Flow node to continue after. */
+  nodeId: string;
+}
+
+interface Run {
+  supabase: Client;
+  sessionId: string;
+  graph: Graph;
+  stack: StackFrame[];
+  context: FlowExecutionContext;
+  variables: Variables;
+  /** True when a timer continued the flow rather than a message from the contact. */
+  unprompted: boolean;
+  result: FlowRunResult;
+}
+
+type NodeOutcome =
+  | void
+  /** Follow the edge leaving one of these handles. */
+  | { handles: string[] }
+  /** Stop here; the session is parked, or settled by the node itself. */
+  | "stop"
+  /** Stop and close the session as cancelled. */
+  | "cancel"
+  /** Continue in the graph the node switched to. */
+  | { enter: FlowNode | undefined };
+
+// ── Loading ──────────────────────────────────────────────────────────────────
+
+/**
+ * Loads what was last published. The canvas saves drafts into the same flows
+ * row, so running flows.nodes would put half-finished edits in front of customers.
+ */
+async function loadPublishedGraph(
+  supabase: Client,
+  flowId: string,
+  workspaceId: string
+): Promise<Graph | null> {
+  const { data: flow, error } = await supabase
+    .from("flows")
+    .select("id, nodes, edges, version, status")
+    .eq("id", flowId)
+    .eq("workspace_id", workspaceId)
+    .maybeSingle();
+  if (error) throw new FlowLoadError(`flow ${flowId} could not be loaded: ${error.message}`);
+  if (!flow || flow.status !== "published") return null;
+
+  const { data: version, error: versionError } = await supabase
+    .from("flow_versions")
+    .select("nodes, edges")
+    .eq("flow_id", flowId)
+    .eq("version", flow.version)
+    .maybeSingle();
+  if (versionError) {
+    throw new FlowLoadError(`flow ${flowId} could not be loaded: ${versionError.message}`);
   }
+  const source = version ?? flow; // Published before versions existed
+  return {
+    flowId,
+    nodes: normalizeNodes(source.nodes),
+    edges: (Array.isArray(source.edges) ? source.edges : []) as unknown as FlowEdge[],
+  };
+}
 
-  // Check for active session waiting for input
-  const { data: activeSession } = await supabase
+async function loadContact(supabase: Client, contactId: string) {
+  const { data } = await supabase
+    .from("contacts")
+    .select(
+      "display_name, email, is_subscribed, contact_tags(tags(name)), contact_custom_fields(value, custom_field_definitions(slug))"
+    )
+    .eq("id", contactId)
+    .maybeSingle();
+  const contact = data as unknown as {
+    display_name: string | null;
+    email: string | null;
+    is_subscribed: boolean;
+    contact_tags: Array<{ tags: { name: string } | null }> | null;
+    contact_custom_fields: Array<{
+      value: string | null;
+      custom_field_definitions: { slug: string } | null;
+    }> | null;
+  } | null;
+  const customFields: Record<string, string> = {};
+  for (const field of contact?.contact_custom_fields ?? []) {
+    if (field.custom_field_definitions) {
+      customFields[field.custom_field_definitions.slug] = field.value ?? "";
+    }
+  }
+  return {
+    name: contact?.display_name ?? "",
+    email: contact?.email ?? "",
+    isSubscribed: contact?.is_subscribed ?? false,
+    tags: (contact?.contact_tags ?? []).flatMap((t) => (t.tags ? [t.tags.name] : [])),
+    customFields,
+  };
+}
+
+/** Variables every flow can use: contact details and custom fields. */
+async function contactVariables(
+  supabase: Client,
+  context: FlowExecutionContext
+): Promise<Variables> {
+  const [contact, { data: identity }] = await Promise.all([
+    loadContact(supabase, context.contactId),
+    supabase
+      .from("contact_channels")
+      .select("platform_username")
+      .eq("contact_id", context.contactId)
+      .eq("channel_id", context.channelId)
+      .limit(1)
+      .maybeSingle(),
+  ]);
+  return {
+    ...contact.customFields,
+    name: contact.name,
+    first_name: firstNameOf(contact.name) ?? "",
+    username: identity?.platform_username ?? "",
+    ...(contact.email ? { email: contact.email } : {}),
+  };
+}
+
+// ── Starting ─────────────────────────────────────────────────────────────────
+
+const newResult = (): FlowRunResult => ({ handled: true, sent: 0, failed: 0 });
+const notHandled = (error?: string): FlowRunResult => ({
+  handled: false,
+  sent: 0,
+  failed: 0,
+  ...(error ? { error } : {}),
+});
+
+/** Starts a published flow for a contact. */
+export async function executeFlow(
+  supabase: Client,
+  context: FlowExecutionContext,
+  options: {
+    triggerType?: string;
+    /** Start behind this button instead of at the trigger. */
+    from?: { nodeId: string; handle: string };
+  } = {}
+): Promise<FlowRunResult> {
+  const graph = await loadPublishedGraph(supabase, context.flowId, context.workspaceId);
+  if (!graph) return notHandled("The flow is not published");
+
+  let start: FlowNode | undefined;
+  if (options.from) {
+    const { nodeId, handle } = options.from;
+    if (!hasEdgeFrom(graph.edges, nodeId, handle)) return notHandled("The button leads nowhere");
+    start = targetOf(graph, findNextEdge(graph.edges, nodeId, [handle]));
+  } else {
+    start = entryNode(graph, context.entryNodeId, options.triggerType);
+  }
+  if (!start) return notHandled("The flow has no first step");
+
+  // One conversation, one line of questions: a flow waiting for an answer, or
+  // an earlier run of this same flow, ends when a new one starts.
+  await supabase
     .from("flow_sessions")
-    .select("*")
+    .update({ status: "cancelled", waiting_for_input: false })
     .eq("contact_id", context.contactId)
     .eq("channel_id", context.channelId)
     .eq("status", "active")
-    .eq("waiting_for_input", true)
-    .single();
+    .or(`waiting_for_input.eq.true,flow_id.eq.${context.flowId}`);
 
-  if (activeSession) {
-    return resumeSession(supabase, activeSession, context);
-  }
+  const variables: Variables = {
+    ...(await contactVariables(supabase, context)),
+    ...(context.variables ?? {}),
+  };
+  if (context.incomingMessage.text) variables.message ??= context.incomingMessage.text;
 
-  // Load flow
-  const { data: flow } = await supabase
-    .from("flows")
-    .select("*")
-    .eq("id", context.flowId)
-    .eq("status", "published")
-    .single();
-
-  if (!flow) return;
-
-  const nodes = flow.nodes as unknown as FlowNode[];
-  const edges = flow.edges as unknown as FlowEdge[];
-
-  // Get channel platform and late_account_id
-  const { data: channel } = await supabase
-    .from("channels")
-    .select("platform, late_account_id")
-    .eq("id", context.channelId)
-    .single();
-
-  context.platform = channel?.platform as FlowExecutionContext["platform"];
-  if (channel?.late_account_id && !context.lateAccountId) {
-    context.lateAccountId = channel.late_account_id;
-  }
-
-  // Resolve late_conversation_id from the conversation record if not already set
-  if (!context.lateConversationId && context.conversationId) {
-    const { data: conversation } = await supabase
-      .from("conversations")
-      .select("late_conversation_id")
-      .eq("id", context.conversationId)
-      .single();
-
-    if (conversation?.late_conversation_id) {
-      context.lateConversationId = conversation.late_conversation_id;
-    }
-  }
-
-  // Create session
-  const { data: session } = await supabase
+  const { data: session, error } = await supabase
     .from("flow_sessions")
     .insert({
       contact_id: context.contactId,
       flow_id: context.flowId,
       channel_id: context.channelId,
       status: "active",
-      variables: context.variables || {},
+      variables: variables as Json,
     })
     .select("id")
     .single();
+  if (error || !session) throw new Error(`flow session could not be created: ${error?.message}`);
 
-  if (!session) return;
-
-  // Track flow_started
   await supabase.from("analytics_events").insert({
     workspace_id: context.workspaceId,
     flow_id: context.flowId,
     contact_id: context.contactId,
     event_type: "flow_started",
-    metadata: { triggerId: context.triggerId },
+    metadata: {
+      triggerId: context.triggerId,
+      triggerType: options.triggerType ?? null,
+      channelId: context.channelId,
+    },
   });
 
-  // Find the trigger node (entry point)
-  const triggerNode = nodes.find((n) => n.type === "trigger");
-  if (!triggerNode) return;
-
-  // Get the first connected node
-  const firstEdge = edges.find((e) => e.source === triggerNode.id);
-  if (!firstEdge) return;
-
-  const startNode = nodes.find((n) => n.id === firstEdge.target);
-  if (!startNode) return;
-
-  await traverseNodes(supabase, session.id, startNode, nodes, edges, context, 0);
+  const run: Run = {
+    supabase,
+    sessionId: session.id,
+    graph,
+    stack: [],
+    context: { ...context, variables },
+    variables,
+    unprompted: false,
+    result: newResult(),
+  };
+  try {
+    await traverse(run, start);
+  } catch (err) {
+    await closeSession(supabase, session.id, "cancelled");
+    throw err;
+  }
+  return run.result;
 }
 
-const MAX_TRAVERSAL_DEPTH = 50;
+/** First step behind the trigger that fired; flows can have several triggers. */
+function entryNode(graph: Graph, nodeId?: string, triggerType?: string): FlowNode | undefined {
+  const triggers = graph.nodes.filter((n) => n.type === "trigger");
+  const typeOf = (n: FlowNode) =>
+    (n.data as unknown as { triggerType?: string }).triggerType ?? "keyword";
+  const trigger =
+    triggers.find((n) => n.id === nodeId) ??
+    triggers.find((n) => typeOf(n) === triggerType) ??
+    triggers[0];
+  return trigger && targetOf(graph, findNextEdge(graph.edges, trigger.id));
+}
 
-// Thrown before resumeSession advances current_node_id, so callers may retry
-// without cancelling the session.
-export class FlowLoadError extends Error {}
+const targetOf = (graph: Graph, edge: FlowEdge | undefined) =>
+  edge && graph.nodes.find((n) => n.id === edge.target);
 
-export async function resumeSession(
-  supabase: SupabaseClient<Database>,
-  session: Database["public"]["Tables"]["flow_sessions"]["Row"],
-  context: FlowExecutionContext
-) {
-  const { data: flow, error: flowError } = await supabase
-    .from("flows")
+// ── Continuing with a reply ──────────────────────────────────────────────────
+
+/**
+ * Gives a message to the flow that is waiting for one. Returns null when no
+ * flow waits, or the message is not an answer to it (for example free text
+ * while buttons were offered); triggers may then take the message.
+ */
+export async function continueWithReply(
+  supabase: Client,
+  context: Omit<FlowExecutionContext, "flowId" | "triggerId">
+): Promise<FlowRunResult | null> {
+  const { data: sessions, error } = await supabase
+    .from("flow_sessions")
     .select("*")
-    .eq("id", session.flow_id)
-    .single();
+    .eq("contact_id", context.contactId)
+    .eq("channel_id", context.channelId)
+    .eq("status", "active")
+    .eq("waiting_for_input", true)
+    .gte("updated_at", new Date(Date.now() - WAITING_MAX_AGE_MS).toISOString())
+    .order("updated_at", { ascending: false })
+    .limit(1);
+  if (error) throw new Error(`waiting flow could not be loaded: ${error.message}`);
+  const session = sessions?.[0];
+  if (!session) return null;
 
-  if (!flow) {
-    // postgrest-js swallows transient failures into { data: null, error }, it
-    // does not throw. Only PGRST116 (zero rows) means the flow row is genuinely
-    // gone; anything else is a transient DB/network blip, so throw and let the
-    // caller recover (cron retry with backoff, or the contact's next message on
-    // the webhook path) instead of permanently cancelling the session.
-    if (flowError && flowError.code !== "PGRST116") {
-      throw new FlowLoadError(
-        `flow ${session.flow_id} could not be loaded: ${flowError.message}`
-      );
-    }
+  return resumeSession(supabase, session, {
+    ...context,
+    triggerId: "",
+    flowId: session.flow_id,
+  });
+}
+
+/** Runs the branch behind a button sent earlier, even long after that flow ended. */
+export async function startFromButton(
+  supabase: Client,
+  context: Omit<FlowExecutionContext, "flowId" | "triggerId">
+): Promise<FlowRunResult | null> {
+  const { postbackPayload, quickReplyPayload, callbackData } = context.incomingMessage;
+  const option = decodeOptionPayload(postbackPayload ?? quickReplyPayload ?? callbackData);
+  if (!option) return null;
+  const result = await executeFlow(
+    supabase,
+    { ...context, triggerId: "", flowId: option.flowId },
+    { triggerType: "button", from: option }
+  );
+  return result.handled ? result : null;
+}
+
+/**
+ * Continues a parked session: with the contact's reply, or, when the message
+ * is empty, because its timer ran out.
+ */
+export async function resumeSession(
+  supabase: Client,
+  session: Session,
+  context: FlowExecutionContext
+): Promise<FlowRunResult | null> {
+  const graph = await loadPublishedGraph(supabase, session.flow_id, context.workspaceId);
+  const node = graph?.nodes.find((n) => n.id === session.current_node_id);
+  if (!graph || !node) {
     await cancelUnresumableSession(
       supabase,
       session.id,
-      `flow ${session.flow_id} no longer exists`
+      graph
+        ? `node ${session.current_node_id} no longer exists in flow ${session.flow_id}`
+        : `flow ${session.flow_id} is no longer published`
     );
-    return;
+    return null;
   }
 
-  const nodes = flow.nodes as unknown as FlowNode[];
-  const edges = flow.edges as unknown as FlowEdge[];
+  const reply = context.incomingMessage;
+  const isTimer = !Object.values(reply).some((v) => v !== undefined && v !== null && v !== false);
+  const variables = (session.variables ?? {}) as Variables;
+  const step = isTimer
+    ? afterTimeout(graph, node)
+    : afterReply(graph, node, reply, variables, session.flow_id);
+  if (step === "not_mine") return null;
 
-  const { data: channel } = await supabase
-    .from("channels")
-    .select("platform, late_account_id")
-    .eq("id", context.channelId)
-    .single();
-
-  context.platform = channel?.platform as FlowExecutionContext["platform"];
-  if (channel?.late_account_id && !context.lateAccountId) {
-    context.lateAccountId = channel.late_account_id;
-  }
-
-  // Resolve late_conversation_id if not set
-  if (!context.lateConversationId && context.conversationId) {
-    const { data: conversation } = await supabase
-      .from("conversations")
-      .select("late_conversation_id")
-      .eq("id", context.conversationId)
-      .single();
-
-    if (conversation?.late_conversation_id) {
-      context.lateConversationId = conversation.late_conversation_id;
-    }
-  }
-
-  context.variables = (session.variables as Record<string, string>) || {};
-
-  // The resume is driven by a fresh reply; make {{message}} reflect it.
-  if (context.incomingMessage.text) {
-    context.variables.message = context.incomingMessage.text;
-  }
-
-  // Update session
-  await supabase
+  // Two messages in quick succession must not both continue the flow.
+  const { data: claimed, error: claimError } = await supabase
     .from("flow_sessions")
     .update({ waiting_for_input: false, waiting_until: null })
-    .eq("id", session.id);
+    .eq("id", session.id)
+    .eq("status", "active")
+    .eq("waiting_for_input", session.waiting_for_input)
+    .select("id");
+  if (claimError) throw new FlowLoadError(`session could not be claimed: ${claimError.message}`);
+  if (!claimed?.length) return newResult();
 
-  // Continue from current node
-  const currentNode = nodes.find((n) => n.id === session.current_node_id);
-  if (!currentNode) {
-    // The flow was edited and the paused-on node removed; the session can
-    // never advance, so settle it instead of leaving it active forever.
-    await cancelUnresumableSession(
-      supabase,
-      session.id,
-      `node ${session.current_node_id} no longer exists in flow ${session.flow_id}`
-    );
-    return;
-  }
-
-  // Get next node after the current one
-  const nextEdge = edges.find((e) => e.source === currentNode.id);
-  if (!nextEdge) {
-    await completeSession(supabase, session.id);
-    return;
-  }
-
-  const nextNode = nodes.find((n) => n.id === nextEdge.target);
-  if (!nextNode) {
-    await completeSession(supabase, session.id);
-    return;
-  }
-
-  await traverseNodes(supabase, session.id, nextNode, nodes, edges, context, 0);
-}
-
-async function cancelUnresumableSession(
-  supabase: SupabaseClient<Database>,
-  sessionId: string,
-  reason: string
-) {
-  console.error(`Cancelling flow session ${sessionId}: ${reason}`);
-  const { error } = await supabase
-    .from("flow_sessions")
-    .update({ status: "cancelled" })
-    .eq("id", sessionId);
-  if (error) {
-    // postgrest swallows network failures into { error }, so an unchecked
-    // cancel can silently no-op and strand the session as active forever.
-    // current_node_id has not advanced, so FlowLoadError lets callers retry
-    // and re-attempt the cancel.
-    throw new FlowLoadError(
-      `session ${sessionId} could not be cancelled (${reason}): ${error.message}`
-    );
-  }
-}
-
-async function traverseNodes(
-  supabase: SupabaseClient<Database>,
-  sessionId: string,
-  node: FlowNode,
-  nodes: FlowNode[],
-  edges: FlowEdge[],
-  context: FlowExecutionContext,
-  depth: number = 0
-) {
-  if (depth >= MAX_TRAVERSAL_DEPTH) {
-    console.error(`Flow traversal exceeded max depth (${MAX_TRAVERSAL_DEPTH}), stopping. Flow: ${context.flowId}`);
-    await completeSession(supabase, sessionId);
-    return;
-  }
-  // Update current node
-  await supabase
-    .from("flow_sessions")
-    .update({ current_node_id: node.id })
-    .eq("id", sessionId);
-
-  // Track analytics
-  await supabase.from("analytics_events").insert({
-    workspace_id: context.workspaceId,
-    flow_id: context.flowId,
-    contact_id: context.contactId,
-    event_type: "node_executed",
-    metadata: { nodeId: node.id, nodeType: node.type },
-  });
-
-  // Execute the node
-  const result = await executeNode(supabase, node, context, sessionId);
-
-  // Persist variables written by output-producing nodes so they survive
-  // pauses (resumeSession reloads them from the session row).
-  if (node.type === "aiResponse" || node.type === "httpRequest") {
-    await supabase
-      .from("flow_sessions")
-      .update({ variables: (context.variables ?? {}) as Json })
-      .eq("id", sessionId);
-  }
-
-  // If the node pauses execution (delay, wait for input, human takeover), stop
-  if (result === "pause") return;
-
-  // Find next node(s)
-  let nextEdge: FlowEdge | undefined;
-
-  if (result && typeof result === "string" && result.startsWith("handle:")) {
-    // Condition/split nodes specify which handle to follow
-    const handle = result.replace("handle:", "");
-    nextEdge = edges.find(
-      (e) => e.source === node.id && e.sourceHandle === handle
-    );
-  } else {
-    nextEdge = edges.find((e) => e.source === node.id);
-  }
-
-  if (!nextEdge) {
-    await completeSession(supabase, sessionId);
-    return;
-  }
-
-  const nextNode = nodes.find((n) => n.id === nextEdge!.target);
-  if (!nextNode) {
-    await completeSession(supabase, sessionId);
-    return;
-  }
-
-  // Continue to next node
-  await traverseNodes(supabase, sessionId, nextNode, nodes, edges, context, depth + 1);
-}
-
-async function executeNode(
-  supabase: SupabaseClient<Database>,
-  node: FlowNode,
-  context: FlowExecutionContext,
-  sessionId: string
-): Promise<string | void> {
-  switch (node.type) {
-    case "sendMessage":
-      return executeSendMessage(supabase, node.data as SendMessageNodeData, context);
-    case "condition":
-      return executeCondition(supabase, node.data as ConditionNodeData, context);
-    case "delay":
-      return executeDelay(supabase, node.data as DelayNodeData, sessionId, node.id, context);
-    case "addTag":
-    case "removeTag":
-      return executeTag(supabase, node.data as TagNodeData, context);
-    case "setCustomField":
-      return executeSetField(supabase, node.data as SetFieldNodeData, context);
-    case "httpRequest":
-      return executeHttpRequest(node.data as HttpRequestNodeData, context);
-    case "goToFlow":
-      return executeGoToFlow(supabase, node.data as GoToFlowNodeData, context, sessionId);
-    case "humanTakeover":
-      return executeHumanTakeover(supabase, context, sessionId);
-    case "subscribe":
-    case "unsubscribe":
-      return executeSubscription(supabase, node.type, context);
-    case "commentReply":
-      return executeCommentReply(supabase, node.data as CommentReplyNodeData, context);
-    case "privateReply":
-      return executePrivateReply(supabase, node.data as PrivateReplyNodeData, context);
-    case "aiResponse":
-      return executeAiResponse(supabase, node.data as AiResponseNodeData, context, sessionId);
-    case "abSplit":
-      return executeABSplit(node.data as ABSplitNodeData);
-    case "smartDelay":
-      // Wait for next input
-      await supabase
-        .from("flow_sessions")
-        .update({ waiting_for_input: true, current_node_id: node.id })
-        .eq("id", sessionId);
-      return "pause";
-    case "enrollSequence":
-      return executeEnrollSequence(supabase, node.data as EnrollSequenceNodeData, context);
-    default:
-      return;
-  }
-}
-
-async function sendFirstMessageAsPrivateReply(
-  supabase: SupabaseClient<Database>,
-  zernio: ReturnType<typeof createZernioClient>,
-  data: SendMessageNodeData,
-  context: FlowExecutionContext,
-  lateAccountId: string
-) {
-  const first = data.messages[0];
-  if (!first) return;
-
-  const text = interpolateVariables(
-    adaptMessage(first, context.platform ?? "instagram").text,
-    context.variables || {}
-  );
-
-  try {
-    await zernio.comments.sendPrivateReplyToComment({
-      path: {
-        postId: String(context.variables!.post_id),
-        commentId: String(context.variables!.comment_id),
-      },
-      body: { accountId: lateAccountId, message: text },
-    });
-
-    await supabase.from("messages").insert({
-      conversation_id: context.conversationId,
-      direction: "outbound",
-      text,
-      sent_by_flow_id: context.flowId,
-      status: "sent",
-    });
-
-    await supabase.from("analytics_events").insert({
-      workspace_id: context.workspaceId,
-      flow_id: context.flowId,
-      contact_id: context.contactId,
-      event_type: "message_sent",
-    });
-  } catch (error) {
-    console.error("Failed to send comment-context message as private reply:", error);
-    await supabase.from("messages").insert({
-      conversation_id: context.conversationId,
-      direction: "outbound",
-      text,
-      sent_by_flow_id: context.flowId,
-      status: "failed",
-    });
-    return;
-  }
-
-  if (data.messages.length > 1) {
-    console.warn(
-      "Comment flow Send Message node had multiple messages; only the first was sent (one private reply per comment)."
-    );
-  }
-}
-
-async function executeSendMessage(
-  supabase: SupabaseClient<Database>,
-  data: SendMessageNodeData,
-  context: FlowExecutionContext
-) {
-  // Get workspace for API key
-  const { data: workspace } = await supabase
-    .from("workspaces")
-    .select("late_api_key_encrypted")
-    .eq("id", context.workspaceId)
-    .single();
-
-  if (!workspace?.late_api_key_encrypted) return;
-
-  const zernio = createZernioClient(workspace.late_api_key_encrypted);
-
-  // Resolve late_account_id from channel if not in context
-  let lateAccountId = context.lateAccountId;
-  if (!lateAccountId) {
-    const { data: channel } = await supabase
-      .from("channels")
-      .select("late_account_id, platform")
-      .eq("id", context.channelId)
-      .single();
-
-    if (!channel) return;
-    lateAccountId = channel.late_account_id;
-    if (!context.platform) {
-      context.platform = channel.platform as FlowExecutionContext["platform"];
-    }
-  }
-
-  // Resolve late_conversation_id from conversation if not in context
-  let lateConversationId = context.lateConversationId;
-  if (!lateConversationId) {
-    const { data: conversation } = await supabase
-      .from("conversations")
-      .select("late_conversation_id")
-      .eq("id", context.conversationId)
-      .single();
-
-    if (!conversation?.late_conversation_id) {
-      // Comment-triggered flows have no DM conversation yet. Instagram allows
-      // exactly one private reply per comment, so deliver the first message via
-      // the private-reply endpoint instead of silently dropping the whole node
-      // (users build comment flows with plain Send Message nodes, not Private Reply).
-      if (context.variables?.comment_id && context.variables?.post_id && lateAccountId) {
-        await sendFirstMessageAsPrivateReply(supabase, zernio, data, context, lateAccountId);
-        return;
-      }
-      console.error("No late_conversation_id found for conversation:", context.conversationId);
-      return;
-    }
-    lateConversationId = conversation.late_conversation_id;
-  }
-
-  for (const msg of data.messages) {
-    const adapted = adaptMessage(msg, context.platform!);
-    const text = interpolateVariables(adapted.text, context.variables || {});
-
-    try {
-      // Media (image/video/audio) is platform-agnostic, so read it from the raw
-      // message. `mediaUrl` + `mediaType` supersede the legacy image-only `imageUrl`.
-      const rawMsg = msg as { mediaUrl?: string; mediaType?: string; imageUrl?: string };
-      const mediaUrl = rawMsg.mediaUrl || rawMsg.imageUrl;
-      const mediaType = rawMsg.mediaType || (rawMsg.imageUrl ? "image" : undefined);
-
-      const attachments = mediaUrl
-        ? [{ type: mediaType || "image", url: mediaUrl }]
-        : undefined;
-
-      // Build the API body with rich messaging fields
-      const body: Record<string, unknown> = {
-        accountId: lateAccountId,
-        message: text,
-      };
-      // Actually send the media to the recipient. Previously the attachment was only
-      // stored locally and never included in the send body, so flow media never
-      // reached the contact.
-      if (mediaUrl) {
-        body.attachmentUrl = mediaUrl;
-        body.attachmentType = mediaType || "image";
-      }
-
-      if (adapted.buttons?.length) {
-        body.buttons = adapted.buttons;
-      }
-      if (adapted.quickReplies?.length) {
-        body.quickReplies = adapted.quickReplies;
-      }
-      if (adapted.template) {
-        body.template = adapted.template;
-      }
-      if (adapted.replyMarkup) {
-        body.replyMarkup = adapted.replyMarkup;
-      }
-
-      const response = await zernio.messages.sendInboxMessage({
-        path: { conversationId: lateConversationId },
-        body: body as Parameters<typeof zernio.messages.sendInboxMessage>[0]["body"],
-      });
-
-      // Store outbound message
-      await supabase.from("messages").insert({
-        conversation_id: context.conversationId,
-        direction: "outbound",
-        text,
-        attachments: attachments || null,
-        sent_by_flow_id: context.flowId,
-        sent_by_node_id: null,
-        platform_message_id: response.data?.data?.messageId || null,
-        status: "sent",
-      });
-
-      await supabase.from("analytics_events").insert({
-        workspace_id: context.workspaceId,
-        flow_id: context.flowId,
-        contact_id: context.contactId,
-        event_type: "message_sent",
-      });
-    } catch (error) {
-      console.error("Failed to send message:", error);
-      await supabase.from("messages").insert({
-        conversation_id: context.conversationId,
-        direction: "outbound",
-        text,
-        sent_by_flow_id: context.flowId,
-        status: "failed",
-      });
-
-      await supabase.from("analytics_events").insert({
-        workspace_id: context.workspaceId,
-        flow_id: context.flowId,
-        contact_id: context.contactId,
-        event_type: "message_failed",
-        metadata: { error: error instanceof Error ? error.message : "Unknown error" },
-      });
-    }
-
-    // Small delay between messages
-    if (data.messages.length > 1) {
-      await new Promise((resolve) => setTimeout(resolve, 500));
-    }
-  }
-}
-
-async function executeCondition(
-  supabase: SupabaseClient<Database>,
-  data: ConditionNodeData,
-  context: FlowExecutionContext
-): Promise<string> {
-  const { data: contact } = await supabase
-    .from("contacts")
-    .select("*, contact_tags(tag_id, tags(name)), contact_custom_fields(field_id, value, custom_field_definitions(slug))")
-    .eq("id", context.contactId)
-    .single();
-
-  if (!contact) return "handle:false";
-
-  const results = data.conditions.map((condition) => {
-    let fieldValue: string | undefined;
-
-    // Check built-in fields
-    if (condition.field === "platform") {
-      fieldValue = context.platform;
-    } else if (condition.field === "is_subscribed") {
-      fieldValue = String(contact.is_subscribed);
-    } else if (condition.field.startsWith("tag:")) {
-      const tagName = condition.field.replace("tag:", "");
-      const hasTags = Array.isArray(contact.contact_tags);
-      const hasTag = hasTags && (contact.contact_tags as Array<{ tags: { name: string } | null }>).some(
-        (ct) => ct.tags?.name === tagName
-      );
-      fieldValue = String(hasTag);
-    } else if (condition.field.startsWith("variable:")) {
-      const varName = condition.field.replace("variable:", "");
-      fieldValue = context.variables?.[varName];
-    } else {
-      // Check custom fields
-      const customFields = contact.contact_custom_fields as Array<{
-        value: string;
-        custom_field_definitions: { slug: string } | null;
-      }> | null;
-      const field = customFields?.find(
-        (f) => f.custom_field_definitions?.slug === condition.field
-      );
-      fieldValue = field?.value;
-    }
-
-    return evaluateCondition(fieldValue, condition.operator, condition.value);
-  });
-
-  const passed =
-    data.logic === "and" ? results.every(Boolean) : results.some(Boolean);
-
-  return passed ? "handle:true" : "handle:false";
-}
-
-function evaluateCondition(
-  actual: string | undefined,
-  operator: string,
-  expected: string
-): boolean {
-  switch (operator) {
-    case "equals":
-      return actual === expected;
-    case "not_equals":
-      return actual !== expected;
-    case "contains":
-      return actual?.includes(expected) || false;
-    case "exists":
-      return actual !== undefined && actual !== null && actual !== "";
-    case "gt":
-      return Number(actual) > Number(expected);
-    case "lt":
-      return Number(actual) < Number(expected);
-    default:
-      return false;
-  }
-}
-
-async function executeDelay(
-  supabase: SupabaseClient<Database>,
-  data: DelayNodeData,
-  sessionId: string,
-  nodeId: string,
-  context: FlowExecutionContext
-) {
-  const multipliers: Record<string, number> = {
-    seconds: 1000,
-    minutes: 60 * 1000,
-    hours: 60 * 60 * 1000,
-    days: 24 * 60 * 60 * 1000,
+  const merged: Variables = {
+    ...(await contactVariables(supabase, context)),
+    ...variables,
+    ...(reply.text ? { message: reply.text } : {}),
+  };
+  const run: Run = {
+    supabase,
+    sessionId: session.id,
+    graph,
+    stack: (Array.isArray(session.flow_stack) ? session.flow_stack : []) as unknown as StackFrame[],
+    context: { ...context, flowId: session.flow_id, variables: merged },
+    variables: merged,
+    unprompted: isTimer,
+    result: newResult(),
   };
 
-  const delayMs = data.duration * (multipliers[data.unit] || 1000);
-  const runAt = new Date(Date.now() + delayMs).toISOString();
+  try {
+    if (step.retry !== undefined) {
+      await askAgain(run, node, step.retry);
+      return run.result;
+    }
+    if (step.answer !== undefined) await saveAnswer(run, node, step.answer);
+    const next = step.end
+      ? undefined
+      : targetOf(graph, findNextEdge(graph.edges, node.id, step.handles));
+    await traverse(run, next);
+    return run.result;
+  } catch (err) {
+    // Part of the flow already ran; continuing later could repeat messages.
+    await closeSession(supabase, session.id, "cancelled");
+    throw new Error(`flow stopped midway: ${err instanceof Error ? err.message : err}`);
+  }
+}
 
-  // Schedule a job to resume the flow
-  await supabase.from("scheduled_jobs").insert({
+type ReplyStep =
+  | "not_mine"
+  | { retry: number }
+  | { retry?: undefined; handles?: string[]; answer?: string; end?: boolean };
+
+function afterTimeout(graph: Graph, node: FlowNode): Exclude<ReplyStep, "not_mine" | { retry: number }> {
+  if (hasEdgeFrom(graph.edges, node.id, "no_reply")) return { handles: ["no_reply"] };
+  // Without a separate "no reply" branch, a wait simply moves on; an
+  // unanswered question must not pretend it was answered.
+  return node.type === "askQuestion" || node.type === "sendMessage" ? { end: true } : {};
+}
+
+function afterReply(
+  graph: Graph,
+  node: FlowNode,
+  reply: FlowExecutionContext["incomingMessage"],
+  variables: Variables,
+  flowId: string
+): ReplyStep {
+  const payload = reply.postbackPayload ?? reply.quickReplyPayload ?? reply.callbackData;
+  const target = decodeOptionPayload(payload);
+  // A tap on a button from some earlier message is not an answer to this step.
+  if (target && (target.nodeId !== node.id || target.flowId !== flowId)) return "not_mine";
+
+  if (node.type === "sendMessage") {
+    const options = listOptions((node.data as SendMessageNodeData).messages);
+    const chosen = matchOption(options, { text: reply.text, payload });
+    if (chosen && hasEdgeFrom(graph.edges, node.id, chosen.handle)) {
+      return { handles: [chosen.handle] };
+    }
+    // The plain connection means "any other reply"
+    return (chosen || reply.text) && findNextEdge(graph.edges, node.id) ? {} : "not_mine";
+  }
+
+  if (node.type === "askQuestion") {
+    const data = node.data as unknown as AskQuestionNodeData;
+    const answer = parseAnswer(reply.text, data.answerType);
+    if (answer !== null) return { answer };
+    const retries = Number(variables[retryKey(node)] ?? 0);
+    if (retries < (data.maxRetries ?? 2)) return { retry: retries + 1 };
+    return afterTimeout(graph, node);
+  }
+  return {};
+}
+
+const retryKey = (node: FlowNode) => `retries_${node.id}`;
+
+async function askAgain(run: Run, node: FlowNode, attempt: number) {
+  const data = node.data as unknown as AskQuestionNodeData;
+  run.variables[retryKey(node)] = attempt;
+  await saveVariables(run);
+  const text = data.retryMessage?.trim() || data.question;
+  const outcome = await send(run, node, { text });
+  if (outcome.status === "sent") await waitForReply(run, node, data);
+  else await closeSession(run.supabase, run.sessionId, "cancelled");
+}
+
+async function saveAnswer(run: Run, node: FlowNode, answer: string) {
+  const data = node.data as unknown as AskQuestionNodeData;
+  run.variables.answer = answer;
+  delete run.variables[retryKey(node)];
+  if (data.saveTo?.trim()) await setCustomField(run, data.saveTo, answer);
+  if (data.answerType === "email") {
+    await run.supabase.from("contacts").update({ email: answer }).eq("id", run.context.contactId);
+    run.variables.email = answer;
+  }
+  await saveVariables(run);
+}
+
+// ── Traversal ────────────────────────────────────────────────────────────────
+
+async function traverse(run: Run, start: FlowNode | undefined) {
+  let node = start;
+  for (let steps = 0; ; steps++) {
+    if (!node) {
+      node = await returnFromSubflow(run);
+      if (!node) {
+        await completeSession(run);
+        return;
+      }
+    }
+    if (steps >= MAX_STEPS) {
+      console.error(`Flow ${run.context.flowId} ran ${MAX_STEPS} steps without a pause; stopping`);
+      await closeSession(run.supabase, run.sessionId, "cancelled");
+      return;
+    }
+
+    // Also the stop signal: a teammate who takes over cancels the session.
+    const { data: advanced, error } = await run.supabase
+      .from("flow_sessions")
+      .update({ current_node_id: node.id })
+      .eq("id", run.sessionId)
+      .eq("status", "active")
+      .select("id");
+    if (error) throw new Error(`session could not be advanced: ${error.message}`);
+    if (!advanced?.length) return;
+
+    await run.supabase.from("analytics_events").insert({
+      workspace_id: run.context.workspaceId,
+      flow_id: run.graph.flowId,
+      contact_id: run.context.contactId,
+      event_type: "node_executed",
+      metadata: { nodeId: node.id, nodeType: node.type },
+    });
+
+    const outcome = await executeNode(run, node);
+    if (outcome === "stop") return;
+    if (outcome === "cancel") {
+      await closeSession(run.supabase, run.sessionId, "cancelled");
+      return;
+    }
+    node =
+      outcome && "enter" in outcome
+        ? outcome.enter
+        : targetOf(run.graph, findNextEdge(run.graph.edges, node.id, outcome?.handles));
+  }
+}
+
+async function returnFromSubflow(run: Run): Promise<FlowNode | undefined> {
+  while (run.stack.length > 0) {
+    const frame = run.stack.pop()!;
+    const graph = await loadPublishedGraph(run.supabase, frame.flowId, run.context.workspaceId);
+    if (!graph) continue;
+    await switchFlow(run, graph);
+    const next = targetOf(graph, findNextEdge(graph.edges, frame.nodeId));
+    if (next) return next;
+  }
+  return undefined;
+}
+
+async function switchFlow(run: Run, graph: Graph) {
+  run.graph = graph;
+  run.context.flowId = graph.flowId;
+  const { error } = await run.supabase
+    .from("flow_sessions")
+    .update({ flow_id: graph.flowId, flow_stack: run.stack as unknown as Json })
+    .eq("id", run.sessionId);
+  if (error) throw new Error(`session could not switch flows: ${error.message}`);
+}
+
+async function executeNode(run: Run, node: FlowNode): Promise<NodeOutcome> {
+  switch (node.type) {
+    case "sendMessage":
+      return executeSendMessage(run, node);
+    case "askQuestion": {
+      const data = node.data as unknown as AskQuestionNodeData;
+      delete run.variables[retryKey(node)];
+      const sent = await send(run, node, { text: data.question });
+      if (sent.status !== "sent") return "cancel";
+      return waitForReply(run, node, data);
+    }
+    case "smartDelay":
+      return waitForReply(run, node, node.data as SmartDelayNodeData);
+    case "delay":
+      return executeDelay(run, node);
+    case "condition":
+      return executeCondition(run, node.data as unknown as ConditionNodeData);
+    case "abSplit":
+      return { handles: pickSplitPath((node.data as ABSplitNodeData).paths).handles };
+    case "addTag":
+    case "removeTag":
+      return executeTag(run, node);
+    case "setCustomField": {
+      const data = node.data as SetFieldNodeData;
+      return setCustomField(run, data.fieldSlug, interpolate(data.value ?? "", run.variables));
+    }
+    case "httpRequest":
+      return executeHttpRequest(run, node.data as HttpRequestNodeData);
+    case "goToFlow":
+      return executeGoToFlow(run, node);
+    case "humanTakeover": {
+      const note = (node.data as HumanTakeoverNodeData).message;
+      await requestHuman(run.supabase, run.context.conversationId, {
+        note: note && interpolate(note, run.variables),
+        pause: true,
+      });
+      await handOver(run);
+      return "stop";
+    }
+    case "subscribe":
+      await run.supabase
+        .from("contacts")
+        .update({ is_subscribed: true })
+        .eq("id", run.context.contactId);
+      return;
+    case "unsubscribe":
+      await run.supabase
+        .from("contacts")
+        .update({ is_subscribed: false })
+        .eq("id", run.context.contactId);
+      return;
+    case "commentReply": {
+      const comment = commentOf(run);
+      if (!comment) return;
+      await replyToComment(run.supabase, {
+        workspaceId: run.context.workspaceId,
+        channelId: run.context.channelId,
+        ...comment,
+        text: interpolate(pickVariant((node.data as CommentReplyNodeData).text ?? ""), run.variables),
+      });
+      return;
+    }
+    case "privateReply": {
+      const data = node.data as PrivateReplyNodeData;
+      const sent = await send(run, node, { text: data.text, imageUrl: data.imageUrl });
+      return sent.status === "refused" ? "cancel" : undefined;
+    }
+    case "aiResponse":
+      return executeAiNode(run, node);
+    case "enrollSequence": {
+      const outcome = await enrollInSequence(run.supabase, {
+        workspaceId: run.context.workspaceId,
+        sequenceId: (node.data as EnrollSequenceNodeData).sequenceId,
+        contactId: run.context.contactId,
+        channelId: run.context.channelId,
+      });
+      if (!outcome.enrolled) console.warn(`Not enrolled in sequence: ${outcome.reason}`);
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+// ── Sending ──────────────────────────────────────────────────────────────────
+
+/** The comment this run answers, if it started from one. */
+function commentOf(run: Run) {
+  const { comment_id, post_id } = run.variables;
+  return comment_id && post_id
+    ? { commentId: String(comment_id), postId: String(post_id) }
+    : undefined;
+}
+
+const PRIVATE_REPLY_USED = "private_reply_used";
+
+async function send(
+  run: Run,
+  node: FlowNode,
+  message: MessageItem,
+  /** raw: AI text goes out as written, so {{...}} inside it is not expanded. */
+  { raw = false } = {}
+): Promise<SendResult> {
+  // Instagram allows exactly one private reply per comment; it opens the chat.
+  const comment = run.variables[PRIVATE_REPLY_USED] ? undefined : commentOf(run);
+  const outcome = await sendMessage(run.supabase, {
+    conversationId: run.context.conversationId,
+    content: raw ? message : interpolateDeep(message, run.variables),
+    kind: run.unprompted ? "unprompted" : "reply",
+    flowId: run.graph.flowId,
+    nodeId: node.id,
+    comment,
+  });
+  if (outcome.status === "sent") {
+    run.result.sent++;
+    if (comment) {
+      run.variables[PRIVATE_REPLY_USED] = true;
+      await saveVariables(run);
+    }
+  } else {
+    run.result.error = outcome.error;
+    if (outcome.status === "failed") run.result.failed++;
+  }
+  return outcome;
+}
+
+async function executeSendMessage(run: Run, node: FlowNode): Promise<NodeOutcome> {
+  const branching = run.graph.edges.some(
+    (e) => e.source === node.id && e.sourceHandle?.startsWith(OPTION_PREFIX)
+  );
+  let messages = ((node.data as SendMessageNodeData).messages ?? [])
+    .map((m, i) => withBranchPayloads(run, node, m, i))
+    .filter(hasContent);
+  if (commentOf(run) && !run.variables[PRIVATE_REPLY_USED]) messages = mergeForPrivateReply(messages);
+  if (messages.length === 0) return;
+
+  let sentAny = false;
+  for (const [i, message] of messages.entries()) {
+    if (i > 0) await sleep(500);
+    const outcome = await send(run, node, message);
+    if (outcome.status === "refused") return "cancel";
+    if (outcome.status === "sent") sentAny = true;
+  }
+  // Nobody can answer buttons that never arrived.
+  if (branching) return sentAny ? waitForReply(run, node) : "cancel";
+}
+
+/** Buttons with their own branch carry an address back to it. */
+function withBranchPayloads(run: Run, node: FlowNode, message: MessageItem, m: number): MessageItem {
+  const payloadFor = (option: { id?: string; payload?: string }, at: string) => {
+    const handle = optionHandle(option, at);
+    return hasEdgeFrom(run.graph.edges, node.id, handle)
+      ? encodeOptionPayload(run.graph.flowId, node.id, handle)
+      : option.payload;
+  };
+  return {
+    ...message,
+    quickReplies: message.quickReplies?.map((q, i) => ({
+      ...q,
+      payload: payloadFor(q, `q${m}.${i}`) ?? "",
+    })),
+    buttons: message.buttons?.map((b, i) => ({ ...b, payload: payloadFor(b, `b${m}.${i}`) })),
+    carousel: message.carousel && {
+      elements: message.carousel.elements.map((el, c) => ({
+        ...el,
+        buttons: el.buttons?.map((b, i) => ({ ...b, payload: payloadFor(b, `c${m}.${c}.${i}`) })),
+      })),
+    },
+  };
+}
+
+/** Only one message may answer a comment, so consecutive texts travel together. */
+function mergeForPrivateReply(messages: MessageItem[]): MessageItem[] {
+  const isText = (m: MessageItem) => !!m.text?.trim() && !m.mediaUrl && !m.imageUrl && !m.carousel;
+  const count = messages.findIndex((m) => !isText(m));
+  const texts = count === -1 ? messages : messages.slice(0, count);
+  if (texts.length < 2) return messages;
+  const merged: MessageItem = {
+    text: texts.map((m) => m.text!.trim()).join("\n\n"),
+    buttons: texts.flatMap((m) => m.buttons ?? []),
+    quickReplies: texts.flatMap((m) => m.quickReplies ?? []),
+  };
+  return [merged, ...messages.slice(texts.length)];
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ── Waiting ──────────────────────────────────────────────────────────────────
+
+async function waitForReply(
+  run: Run,
+  node: FlowNode,
+  data?: { timeout?: number; timeoutUnit?: string }
+): Promise<"stop"> {
+  const ms = Number(data?.timeout) > 0 ? durationMs(data?.timeout, data?.timeoutUnit ?? "hours", 0) : 0;
+  const until = ms > 0 ? new Date(Date.now() + ms).toISOString() : null;
+  if (until) await scheduleResume(run, node, until);
+  await park(run, { waiting_for_input: true, waiting_until: until });
+  return "stop";
+}
+
+async function executeDelay(run: Run, node: FlowNode): Promise<NodeOutcome> {
+  const data = node.data as DelayNodeData;
+  const fixed = data.waitUntilUtc ?? data.waitUntil;
+  const ms = fixed
+    ? new Date(fixed).getTime() - Date.now()
+    : durationMs(data.duration ?? 0, data.unit, 0);
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  if (ms <= INLINE_DELAY_MS) {
+    await sleep(ms);
+    return;
+  }
+  const until = new Date(Date.now() + ms).toISOString();
+  await scheduleResume(run, node, until);
+  await park(run, { waiting_for_input: false, waiting_until: until });
+  return "stop";
+}
+
+async function scheduleResume(run: Run, node: FlowNode, runAt: string) {
+  const { context } = run;
+  const { error } = await run.supabase.from("scheduled_jobs").insert({
     type: "resume_flow",
     payload: {
-      sessionId,
-      nodeId,
-      flowId: context.flowId,
+      sessionId: run.sessionId,
+      nodeId: node.id,
+      /** Lets a timer recognise that the session has since been re-parked. */
+      waitingUntil: runAt,
+      flowId: run.graph.flowId,
       channelId: context.channelId,
       contactId: context.contactId,
       conversationId: context.conversationId,
       workspaceId: context.workspaceId,
-      lateConversationId: context.lateConversationId || null,
-      lateAccountId: context.lateAccountId || null,
-      variables: context.variables || {},
     },
     run_at: runAt,
   });
-
-  // Update session to waiting
-  await supabase
-    .from("flow_sessions")
-    .update({
-      waiting_until: runAt,
-      current_node_id: nodeId,
-    })
-    .eq("id", sessionId);
-
-  return "pause";
+  if (error) throw new Error(`timer could not be scheduled: ${error.message}`);
 }
 
-async function executeTag(
-  supabase: SupabaseClient<Database>,
-  data: TagNodeData,
-  context: FlowExecutionContext
+async function park(
+  run: Run,
+  state: { waiting_for_input: boolean; waiting_until: string | null }
 ) {
-  // Find or create tag
-  const { data: tag } = await supabase
-    .from("tags")
-    .upsert(
-      { workspace_id: context.workspaceId, name: data.tagName },
-      { onConflict: "workspace_id,name" }
-    )
-    .select("id")
-    .single();
+  const { error } = await run.supabase
+    .from("flow_sessions")
+    .update({ ...state, variables: run.variables as Json })
+    .eq("id", run.sessionId)
+    .eq("status", "active");
+  if (error) throw new Error(`session could not be parked: ${error.message}`);
+}
 
-  if (!tag) return;
+async function saveVariables(run: Run) {
+  await run.supabase
+    .from("flow_sessions")
+    .update({ variables: run.variables as Json })
+    .eq("id", run.sessionId);
+}
 
-  if (data.action === "add") {
-    await supabase
-      .from("contact_tags")
-      .upsert({ contact_id: context.contactId, tag_id: tag.id })
-      .select();
-  } else {
-    await supabase
-      .from("contact_tags")
-      .delete()
-      .eq("contact_id", context.contactId)
-      .eq("tag_id", tag.id);
+// ── Logic and actions ────────────────────────────────────────────────────────
+
+async function executeCondition(run: Run, data: ConditionNodeData): Promise<NodeOutcome> {
+  const { supabase, context } = run;
+  const uses = (field: string) => data.conditions?.some((c) => c.field === field);
+  const [contact, { data: channel }, { data: workspace }] = await Promise.all([
+    loadContact(supabase, context.contactId),
+    supabase
+      .from("channels")
+      .select("platform, late_account_id")
+      .eq("id", context.channelId)
+      .single(),
+    supabase
+      .from("workspaces")
+      .select("business_hours, late_api_key_encrypted")
+      .eq("id", context.workspaceId)
+      .single(),
+  ]);
+
+  let isFollower = context.isFollower;
+  if (isFollower === undefined && uses("is_follower") && workspace?.late_api_key_encrypted && channel) {
+    isFollower = await lookUpFollower(run, workspace.late_api_key_encrypted, channel.late_account_id);
+  }
+
+  const passed = evaluateConditions(data.conditions, data.logic, {
+    platform: channel?.platform,
+    isSubscribed: contact.isSubscribed,
+    tags: contact.tags,
+    customFields: contact.customFields,
+    variables: run.variables,
+    withinBusinessHours: isWithinBusinessHours(
+      workspace?.business_hours as unknown as BusinessHours | null
+    ),
+    isFollower,
+  });
+  return { handles: conditionHandles(passed) };
+}
+
+async function lookUpFollower(run: Run, apiKey: string, accountId: string) {
+  const { data: identity } = await run.supabase
+    .from("contact_channels")
+    .select("platform_sender_id")
+    .eq("contact_id", run.context.contactId)
+    .eq("channel_id", run.context.channelId)
+    .limit(1)
+    .maybeSingle();
+  if (!identity) return undefined;
+  try {
+    const res = await createZernioClient(apiKey).accounts.getInstagramFollowStatus({
+      path: { accountId, userId: identity.platform_sender_id },
+      query: { refresh: true },
+    });
+    return res.data?.isFollower ?? undefined;
+  } catch (err) {
+    console.error("Follow status lookup failed:", err);
+    return undefined;
   }
 }
 
-async function executeSetField(
-  supabase: SupabaseClient<Database>,
-  data: SetFieldNodeData,
-  context: FlowExecutionContext
-) {
-  // Find field definition
-  const { data: fieldDef } = await supabase
+async function executeTag(run: Run, node: FlowNode) {
+  const { supabase, context } = run;
+  const name = interpolate((node.data as TagNodeData).tagName ?? "", run.variables).trim();
+  if (!name) return;
+
+  if (node.type === "removeTag") {
+    const { data: tag } = await supabase
+      .from("tags")
+      .select("id")
+      .eq("workspace_id", context.workspaceId)
+      .eq("name", name)
+      .maybeSingle();
+    if (tag) {
+      await supabase
+        .from("contact_tags")
+        .delete()
+        .eq("contact_id", context.contactId)
+        .eq("tag_id", tag.id);
+    }
+    return;
+  }
+
+  const { data: tag } = await supabase
+    .from("tags")
+    .upsert({ workspace_id: context.workspaceId, name }, { onConflict: "workspace_id,name" })
+    .select("id")
+    .single();
+  if (tag) {
+    await supabase.from("contact_tags").upsert({ contact_id: context.contactId, tag_id: tag.id });
+  }
+}
+
+async function setCustomField(run: Run, field: string, value: string) {
+  const slug = slugify(field ?? "");
+  if (!slug) return;
+  const { supabase, context } = run;
+  // Fields used in a flow are created on first use; nothing else creates them.
+  await supabase
+    .from("custom_field_definitions")
+    .upsert(
+      { workspace_id: context.workspaceId, name: field.trim(), slug, type: "text" },
+      { onConflict: "workspace_id,slug", ignoreDuplicates: true }
+    );
+  const { data: definition } = await supabase
     .from("custom_field_definitions")
     .select("id")
     .eq("workspace_id", context.workspaceId)
-    .eq("slug", data.fieldSlug)
+    .eq("slug", slug)
     .single();
-
-  if (!fieldDef) return;
-
-  const value = interpolateVariables(data.value, context.variables || {});
-
-  await supabase.from("contact_custom_fields").upsert(
-    {
-      contact_id: context.contactId,
-      field_id: fieldDef.id,
-      value,
-    },
-    { onConflict: "contact_id,field_id" }
-  );
+  if (!definition) return;
+  await supabase
+    .from("contact_custom_fields")
+    .upsert(
+      { contact_id: context.contactId, field_id: definition.id, value },
+      { onConflict: "contact_id,field_id" }
+    );
+  run.variables[slug] = value;
+  await saveVariables(run);
 }
 
-async function executeHttpRequest(
-  data: HttpRequestNodeData,
-  context: FlowExecutionContext
-) {
+async function executeHttpRequest(run: Run, data: HttpRequestNodeData) {
+  const method = data.method || "GET";
+  const name = data.responseVariable?.trim();
   try {
-    const url = interpolateVariables(data.url, context.variables || {});
-    const body = data.body
-      ? interpolateVariables(data.body, context.variables || {})
-      : undefined;
-
-    const response = await fetch(url, {
-      method: data.method,
+    const body = data.body?.trim();
+    const isJson = !!body && /^[[{]/.test(body);
+    const response = await safeFetch(interpolateUrl(data.url ?? "", run.variables), {
+      method,
       headers: {
         "Content-Type": "application/json",
-        ...data.headers,
+        ...interpolateDeep(data.headers ?? {}, run.variables),
       },
-      body: data.method !== "GET" ? body : undefined,
+      body:
+        method === "GET" || !body
+          ? undefined
+          : (isJson ? interpolateJson : interpolate)(body, run.variables),
     });
-
-    const responseData = await response.text();
-
-    // Store response in variable if configured
-    if (data.responseVariable && context.variables) {
+    run.variables.http_status = response.status;
+    if (name) {
       try {
-        context.variables[data.responseVariable] = JSON.parse(responseData);
+        run.variables[name] = JSON.parse(response.body);
       } catch {
-        context.variables[data.responseVariable] = responseData;
+        run.variables[name] = response.body;
       }
     }
-  } catch (error) {
-    console.error("HTTP request failed:", error);
+  } catch (err) {
+    console.error("HTTP request failed:", err instanceof Error ? err.message : err);
+    run.variables.http_status = 0;
+    if (name) run.variables[name] = "";
   }
+  await saveVariables(run);
 }
 
-async function executeGoToFlow(
-  supabase: SupabaseClient<Database>,
-  data: GoToFlowNodeData,
-  context: FlowExecutionContext,
-  _sessionId: string
-) {
-  // Execute the target flow
-  await executeFlow(supabase, {
-    ...context,
-    flowId: data.flowId,
+async function executeGoToFlow(run: Run, node: FlowNode): Promise<NodeOutcome> {
+  const data = node.data as GoToFlowNodeData;
+  const target = data.flowId
+    ? await loadPublishedGraph(run.supabase, data.flowId, run.context.workspaceId)
+    : null;
+  if (!target) {
+    console.warn(`Go To Flow: flow ${data.flowId} is not published`);
+    return data.returnAfter ? undefined : "cancel";
+  }
+  if (data.returnAfter) run.stack.push({ flowId: run.graph.flowId, nodeId: node.id });
+  await switchFlow(run, target);
+  return { enter: entryNode(target) };
+}
+
+async function executeAiNode(run: Run, node: FlowNode): Promise<NodeOutcome> {
+  const data = node.data as AiResponseNodeData;
+  const outcome = await generateAiResponse(run.supabase, data, run.context);
+
+  if (outcome.type === "text") {
+    run.variables.ai_response = outcome.text;
+    await saveVariables(run);
+    if (data.sendDirectly === false) return;
+    const sent = await send(run, node, { text: outcome.text }, { raw: true });
+    return sent.status === "sent" ? undefined : "cancel";
+  }
+
+  // Never leave the customer with an invented or broken answer.
+  const isHandoff = outcome.type === "handoff";
+  if (isHandoff && data.handoffMessage?.trim()) {
+    await send(run, node, { text: data.handoffMessage });
+  }
+  await requestHuman(run.supabase, run.context.conversationId, {
+    note: isHandoff
+      ? "The AI passed this conversation to a person."
+      : "The AI could not answer. Check the AI key and model in Settings.",
+    pause: isHandoff,
   });
-  // If returnAfter is true, the current flow will continue after the target flow completes
-  // For now, we just stop the current traversal
-  return "pause";
+  if (!isHandoff) {
+    run.result.failed++;
+    run.result.error = outcome.error;
+    return "cancel";
+  }
+  await handOver(run);
+  return "stop";
 }
 
-async function executeHumanTakeover(
-  supabase: SupabaseClient<Database>,
-  context: FlowExecutionContext,
-  sessionId: string
-) {
-  // Pause automation on the conversation
-  await supabase
-    .from("conversations")
-    .update({ is_automation_paused: true })
-    .eq("id", context.conversationId);
-
-  // Mark session
-  await supabase
+/** Ends this run and any other for the contact, now that a person is needed. */
+async function handOver(run: Run) {
+  await run.supabase
     .from("flow_sessions")
-    .update({
-      human_takeover_at: new Date().toISOString(),
-      status: "completed",
-    })
-    .eq("id", sessionId);
-
-  return "pause";
+    .update({ status: "completed", human_takeover_at: new Date().toISOString() })
+    .eq("id", run.sessionId);
+  await stopActiveSessions(run.supabase, {
+    contactId: run.context.contactId,
+    channelId: run.context.channelId,
+  });
 }
 
-async function executeSubscription(
-  supabase: SupabaseClient<Database>,
-  action: string,
-  context: FlowExecutionContext
-) {
-  await supabase
-    .from("contacts")
-    .update({ is_subscribed: action === "subscribe" })
-    .eq("id", context.contactId);
-}
+// ── Settling ─────────────────────────────────────────────────────────────────
 
-function executeABSplit(data: ABSplitNodeData): string {
-  const totalWeight = data.paths.reduce((sum, p) => sum + p.weight, 0);
-  const random = Math.random() * totalWeight;
-
-  let cumulative = 0;
-  for (let i = 0; i < data.paths.length; i++) {
-    cumulative += data.paths[i].weight;
-    if (random <= cumulative) {
-      return `handle:${data.paths[i].name}`;
-    }
-  }
-
-  return `handle:${data.paths[0].name}`;
-}
-
-/**
- * Post a public reply to the comment that triggered this flow.
- * Uses the comment_id and post_id variables set by the comment processor.
- */
-async function executeCommentReply(
-  supabase: SupabaseClient<Database>,
-  data: CommentReplyNodeData,
-  context: FlowExecutionContext
-) {
-  const { data: workspace } = await supabase
-    .from("workspaces")
-    .select("late_api_key_encrypted")
-    .eq("id", context.workspaceId)
-    .single();
-
-  if (!workspace?.late_api_key_encrypted) return;
-
-  const zernio = createZernioClient(workspace.late_api_key_encrypted);
-
-  // Resolve late_account_id
-  let lateAccountId = context.lateAccountId;
-  if (!lateAccountId) {
-    const { data: channel } = await supabase
-      .from("channels")
-      .select("late_account_id")
-      .eq("id", context.channelId)
-      .single();
-
-    if (!channel) return;
-    lateAccountId = channel.late_account_id;
-  }
-
-  const commentId = context.variables?.comment_id || context.incomingMessage.sender?.id;
-  if (!commentId) return;
-
-  const postId = context.variables?.post_id;
-  if (!postId) {
-    console.error("No post_id in context variables for commentReply node");
-    return;
-  }
-
-  const text = interpolateVariables(data.text, context.variables || {});
-
-  try {
-    await zernio.comments.replyToInboxPost({
-      path: { postId },
-      body: { accountId: lateAccountId, message: text, commentId },
-    });
-  } catch (error) {
-    console.error("Failed to post comment reply:", error);
-  }
-}
-
-/**
- * Send a private DM to the commenter via the Zernio API's private reply endpoint.
- * This creates a DM conversation from a comment context.
- */
-async function executePrivateReply(
-  supabase: SupabaseClient<Database>,
-  data: PrivateReplyNodeData,
-  context: FlowExecutionContext
-) {
-  const { data: workspace } = await supabase
-    .from("workspaces")
-    .select("late_api_key_encrypted")
-    .eq("id", context.workspaceId)
-    .single();
-
-  if (!workspace?.late_api_key_encrypted) return;
-
-  const zernio = createZernioClient(workspace.late_api_key_encrypted);
-
-  // Resolve late_account_id
-  let lateAccountId = context.lateAccountId;
-  if (!lateAccountId) {
-    const { data: channel } = await supabase
-      .from("channels")
-      .select("late_account_id")
-      .eq("id", context.channelId)
-      .single();
-
-    if (!channel) return;
-    lateAccountId = channel.late_account_id;
-  }
-
-  const commentId = context.variables?.comment_id || context.incomingMessage.sender?.id;
-  if (!commentId) return;
-
-  const postId = context.variables?.post_id;
-  if (!postId) {
-    console.error("No post_id in context variables for privateReply node");
-    return;
-  }
-
-  const text = interpolateVariables(data.text, context.variables || {});
-
-  try {
-    await zernio.comments.sendPrivateReplyToComment({
-      path: { postId, commentId },
-      body: { accountId: lateAccountId, message: text },
-    });
-
-    await supabase.from("messages").insert({
-      conversation_id: context.conversationId,
-      direction: "outbound",
-      text,
-      attachments: data.imageUrl
-        ? [{ type: "image", url: data.imageUrl }]
-        : null,
-      sent_by_flow_id: context.flowId,
-      status: "sent",
-    });
-  } catch (error) {
-    console.error("Failed to send private reply:", error);
-    await supabase.from("messages").insert({
-      conversation_id: context.conversationId,
-      direction: "outbound",
-      text,
-      sent_by_flow_id: context.flowId,
-      status: "failed",
-    });
-  }
-}
-
-async function completeSession(
-  supabase: SupabaseClient<Database>,
-  sessionId: string
-) {
-  // Only an active session can complete: a concurrent cancel (e.g. the cron's
-  // stranded-session settle) must not be overwritten to completed. Zero rows
-  // matched also skips the flow_completed analytics event below.
-  const { data: session } = await supabase
+/** Only an active session can be closed: a concurrent cancel must win. */
+async function closeSession(
+  supabase: Client,
+  sessionId: string,
+  status: "completed" | "cancelled"
+): Promise<boolean> {
+  const { data, error } = await supabase
     .from("flow_sessions")
-    .update({ status: "completed" })
+    .update({ status, waiting_for_input: false, waiting_until: null })
     .eq("id", sessionId)
     .eq("status", "active")
-    .select("flow_id, contact_id, channel_id")
-    .single();
-
-  if (session) {
-    const { data: flow } = await supabase
-      .from("flows")
-      .select("workspace_id")
-      .eq("id", session.flow_id)
-      .single();
-
-    if (flow) {
-      await supabase.from("analytics_events").insert({
-        workspace_id: flow.workspace_id,
-        flow_id: session.flow_id,
-        contact_id: session.contact_id,
-        event_type: "flow_completed",
-      });
-    }
-  }
+    .select("id");
+  if (error) console.error(`Session ${sessionId} could not be closed: ${error.message}`);
+  return !!data?.length;
 }
 
-async function executeEnrollSequence(
-  supabase: SupabaseClient<Database>,
-  data: EnrollSequenceNodeData,
-  context: FlowExecutionContext
-) {
-  if (!data.sequenceId) {
-    console.error("enrollSequence node missing sequenceId");
-    return;
-  }
-
-  // Verify sequence exists and is active
-  const { data: sequence } = await supabase
-    .from("sequences")
-    .select("id, steps, status")
-    .eq("id", data.sequenceId)
-    .single();
-
-  if (!sequence || sequence.status !== "active") {
-    console.error("Sequence not found or not active:", data.sequenceId);
-    return;
-  }
-
-  const steps = (sequence.steps as Array<{ type: string; delayMinutes?: number }>) || [];
-  if (steps.length === 0) return;
-
-  // Calculate next_step_at based on first step
-  let nextStepAt: string;
-  const firstStep = steps[0];
-  if (firstStep.type === "delay" && firstStep.delayMinutes) {
-    nextStepAt = new Date(
-      Date.now() + firstStep.delayMinutes * 60 * 1000
-    ).toISOString();
-  } else {
-    nextStepAt = new Date().toISOString();
-  }
-
-  // Create enrollment (ignore duplicate errors)
-  const { error } = await supabase
-    .from("sequence_enrollments")
-    .insert({
-      sequence_id: data.sequenceId,
-      contact_id: context.contactId,
-      channel_id: context.channelId,
-      next_step_at: nextStepAt,
-    });
-
-  if (error && error.code !== "23505") {
-    console.error("Failed to enroll contact in sequence:", error);
-  }
-}
-
-function resolveVariablePath(
-  variables: Record<string, unknown>,
-  path: string
-): unknown {
-  let value: unknown = variables;
-  for (const key of path.split(".")) {
-    if (typeof value !== "object" || value === null) return undefined;
-    value = (value as Record<string, unknown>)[key];
-  }
-  return value;
-}
-
-function interpolateVariables(
-  text: string,
-  variables: Record<string, unknown>
-): string {
-  // Supports dot paths ({{myvar.data.name}}) into object variables (e.g. parsed
-  // httpRequest JSON responses). Unresolved paths leave the token literal.
-  return text.replace(/\{\{(\w+(?:\.\w+)*)\}\}/g, (token, path: string) => {
-    const value = resolveVariablePath(variables, path);
-    if (value === null || value === undefined) return token;
-    return typeof value === "object" ? JSON.stringify(value) : String(value);
+async function completeSession(run: Run) {
+  if (!(await closeSession(run.supabase, run.sessionId, "completed"))) return;
+  await run.supabase.from("analytics_events").insert({
+    workspace_id: run.context.workspaceId,
+    flow_id: run.graph.flowId,
+    contact_id: run.context.contactId,
+    event_type: "flow_completed",
   });
+}
+
+async function cancelUnresumableSession(supabase: Client, sessionId: string, reason: string) {
+  console.error(`Cancelling flow session ${sessionId}: ${reason}`);
+  const { error } = await supabase
+    .from("flow_sessions")
+    .update({ status: "cancelled", waiting_for_input: false })
+    .eq("id", sessionId);
+  if (error) {
+    // postgrest swallows network failures into { error }, so an unchecked
+    // cancel can silently no-op and strand the session as active forever.
+    // current_node_id has not advanced, so FlowLoadError lets callers retry.
+    throw new FlowLoadError(
+      `session ${sessionId} could not be cancelled (${reason}): ${error.message}`
+    );
+  }
 }

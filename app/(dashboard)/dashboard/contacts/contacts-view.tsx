@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import Link from "next/link";
 import {
   Search,
@@ -11,6 +11,9 @@ import {
   XCircle,
   Filter,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Loader2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
@@ -18,16 +21,12 @@ import {
   createEmptyFilter,
   type SegmentFilter,
 } from "@/components/segment-builder";
+import { segmentProblem } from "@/lib/segments";
 import type { Database } from "@/lib/types/database";
+import { findSegmentContacts } from "./actions";
+import { CONTACTS_PER_PAGE, type ContactWithTags } from "./shared";
 
 type Tag = Database["public"]["Tables"]["tags"]["Row"];
-type ContactWithTags = Database["public"]["Tables"]["contacts"]["Row"] & {
-  contact_tags: {
-    tag_id: string;
-    tags: Tag | null;
-  }[];
-};
-
 function formatDate(dateStr: string | null): string {
   if (!dateStr) return "Never";
   const date = new Date(dateStr);
@@ -41,39 +40,105 @@ function formatDate(dateStr: string | null): string {
   return date.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
+interface ContactPage {
+  contacts: ContactWithTags[];
+  total: number;
+}
+
+interface Query {
+  search: string;
+  tag: Tag | null;
+  /** The applied segment, not the one being edited. */
+  segment: SegmentFilter | null;
+  offset: number;
+}
+
+async function fetchContacts(query: Query): Promise<ContactPage> {
+  if (query.segment) {
+    const result = await findSegmentContacts({
+      filter: query.segment,
+      search: query.search,
+      tagId: query.tag?.id,
+      offset: query.offset,
+    });
+    if ("error" in result) throw new Error(result.error);
+    return result;
+  }
+  const params = new URLSearchParams({
+    limit: String(CONTACTS_PER_PAGE),
+    offset: String(query.offset),
+  });
+  if (query.search.trim()) params.set("search", query.search.trim());
+  if (query.tag) params.set("tag", query.tag.name);
+  const res = await fetch(`/api/v1/contacts?${params}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "Contacts could not be loaded");
+  return { contacts: data.contacts, total: data.total ?? 0 };
+}
+
 export function ContactsView({
-  contacts,
+  firstPage,
   tags,
   workspaceId,
 }: {
-  contacts: ContactWithTags[];
+  firstPage: ContactPage;
   tags: Tag[];
   workspaceId: string;
 }) {
-  const [search, setSearch] = useState("");
-  const [selectedTagId, setSelectedTagId] = useState<string | null>(null);
+  const [query, setQuery] = useState<Query>({
+    search: "",
+    tag: null,
+    segment: null,
+    offset: 0,
+  });
+  const [{ contacts, total }, setPage] = useState(firstPage);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [showSegmentBuilder, setShowSegmentBuilder] = useState(false);
   const [segmentFilter, setSegmentFilter] = useState<SegmentFilter>(
     createEmptyFilter()
   );
+  const requestRef = useRef(0);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  const filtered = contacts.filter((contact) => {
-    // Search filter
-    if (search) {
-      const q = search.toLowerCase();
-      const name = contact.display_name?.toLowerCase() ?? "";
-      const email = contact.email?.toLowerCase() ?? "";
-      if (!name.includes(q) && !email.includes(q)) return false;
+  /** Changes the query and loads its results; a new filter starts at page one. */
+  function updateQuery(change: Partial<Query>, delay = 0) {
+    const next = { ...query, offset: 0, ...change };
+    setQuery(next);
+    setLoading(true);
+    setError(null);
+    const request = ++requestRef.current;
+    clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(async () => {
+      try {
+        const page = await fetchContacts(next);
+        if (request === requestRef.current) setPage(page);
+      } catch (err) {
+        if (request !== requestRef.current) return;
+        setError(err instanceof Error ? err.message : "Contacts could not be loaded");
+      } finally {
+        if (request === requestRef.current) setLoading(false);
+      }
+    }, delay);
+  }
+
+  function applySegment() {
+    const problem = segmentProblem(segmentFilter);
+    if (problem) {
+      setError(problem);
+      return;
     }
-    // Tag filter
-    if (selectedTagId) {
-      const hasTag = contact.contact_tags.some(
-        (ct) => ct.tag_id === selectedTagId
-      );
-      if (!hasTag) return false;
-    }
-    return true;
-  });
+    updateQuery({ segment: segmentFilter });
+  }
+
+  function clearSegment() {
+    setSegmentFilter(createEmptyFilter());
+    if (query.segment) updateQuery({ segment: null });
+    else setError(null);
+  }
+
+  const filtering = !!query.search.trim() || !!query.tag || !!query.segment;
+  const selectedTagId = query.tag?.id ?? null;
 
   return (
     <div className="flex h-full flex-col">
@@ -83,7 +148,8 @@ export function ContactsView({
           <div>
             <h1 className="text-2xl font-bold">Contacts</h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              {contacts.length} contact{contacts.length !== 1 ? "s" : ""} in your workspace
+              {total} contact{total !== 1 ? "s" : ""}{" "}
+              {filtering ? "found" : "in your workspace"}
             </p>
           </div>
         </div>
@@ -95,8 +161,8 @@ export function ContactsView({
             <input
               type="text"
               placeholder="Search by name or email..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              value={query.search}
+              onChange={(e) => updateQuery({ search: e.target.value }, 300)}
               className="w-full rounded-lg border border-input bg-background py-2 pl-9 pr-3 text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
             />
           </div>
@@ -104,13 +170,13 @@ export function ContactsView({
             onClick={() => setShowSegmentBuilder(!showSegmentBuilder)}
             className={cn(
               "inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-sm font-medium transition-colors",
-              showSegmentBuilder
+              showSegmentBuilder || query.segment
                 ? "border-primary bg-primary/10 text-primary"
                 : "border-input text-muted-foreground hover:bg-accent hover:text-foreground"
             )}
           >
             <Filter className="h-4 w-4" />
-            Segment
+            Segment{query.segment ? " (applied)" : ""}
             <ChevronDown
               className={cn(
                 "h-3.5 w-3.5 transition-transform",
@@ -128,6 +194,21 @@ export function ContactsView({
               onChange={setSegmentFilter}
               workspaceId={workspaceId}
             />
+            <div className="mt-3 flex items-center gap-2">
+              <button
+                onClick={applySegment}
+                disabled={loading}
+                className="rounded-lg bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+              >
+                Apply segment
+              </button>
+              <button
+                onClick={clearSegment}
+                className="rounded-lg px-3 py-1.5 text-sm font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+              >
+                Clear
+              </button>
+            </div>
           </div>
         )}
 
@@ -135,7 +216,7 @@ export function ContactsView({
         {tags.length > 0 && (
           <div className="mt-3 flex flex-wrap gap-1.5">
             <button
-              onClick={() => setSelectedTagId(null)}
+              onClick={() => updateQuery({ tag: null })}
               className={cn(
                 "rounded-full px-2.5 py-1 text-xs font-medium transition-colors",
                 selectedTagId === null
@@ -149,7 +230,7 @@ export function ContactsView({
               <button
                 key={tag.id}
                 onClick={() =>
-                  setSelectedTagId(tag.id === selectedTagId ? null : tag.id)
+                  updateQuery({ tag: tag.id === selectedTagId ? null : tag })
                 }
                 className={cn(
                   "rounded-full px-2.5 py-1 text-xs font-medium transition-colors",
@@ -171,18 +252,24 @@ export function ContactsView({
             ))}
           </div>
         )}
+        {error && <p className="mt-3 text-sm text-destructive">{error}</p>}
       </div>
 
       {/* Table */}
-      <div className="flex-1 overflow-auto">
-        {filtered.length === 0 ? (
+      <div
+        className={cn("flex-1 overflow-auto transition-opacity", loading && "opacity-60")}
+        aria-busy={loading}
+      >
+        {contacts.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-20">
             <Users className="h-10 w-10 text-muted-foreground/40" />
             <p className="mt-3 text-sm font-medium text-muted-foreground">
               No contacts found
             </p>
             <p className="mt-1 text-xs text-muted-foreground/70">
-              Contacts are created automatically when someone messages your channels
+              {filtering
+                ? "Try a different search, tag or segment"
+                : "Contacts are created automatically when someone messages your channels"}
             </p>
           </div>
         ) : (
@@ -207,10 +294,10 @@ export function ContactsView({
               </tr>
             </thead>
             <tbody>
-              {filtered.map((contact) => {
+              {contacts.map((contact) => {
                 const contactTags = contact.contact_tags
                   .map((ct) => ct.tags)
-                  .filter(Boolean) as Tag[];
+                  .filter((tag) => tag !== null);
 
                 return (
                   <tr
@@ -309,6 +396,38 @@ export function ContactsView({
           </table>
         )}
       </div>
+
+      {/* Pagination */}
+      {(total > CONTACTS_PER_PAGE || query.offset > 0) && (
+        <div className="flex items-center justify-between border-t border-border px-8 py-3 text-sm text-muted-foreground">
+          <span className="flex items-center gap-2">
+            {contacts.length > 0
+              ? `${query.offset + 1}–${query.offset + contacts.length} of ${total}`
+              : `0 of ${total}`}
+            {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() =>
+                updateQuery({ offset: Math.max(0, query.offset - CONTACTS_PER_PAGE) })
+              }
+              disabled={loading || query.offset === 0}
+              className="inline-flex items-center gap-1 rounded-lg border border-input px-3 py-1.5 font-medium hover:bg-accent hover:text-foreground disabled:opacity-50"
+            >
+              <ChevronLeft className="h-4 w-4" />
+              Previous
+            </button>
+            <button
+              onClick={() => updateQuery({ offset: query.offset + CONTACTS_PER_PAGE })}
+              disabled={loading || query.offset + CONTACTS_PER_PAGE >= total}
+              className="inline-flex items-center gap-1 rounded-lg border border-input px-3 py-1.5 font-medium hover:bg-accent hover:text-foreground disabled:opacity-50"
+            >
+              Next
+              <ChevronRight className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

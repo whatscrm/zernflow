@@ -15,7 +15,14 @@ import type { Zernio } from "./zernio-client";
 export const WEBHOOK_NAME = "Zernflow";
 
 /** Events Zernflow needs delivered to its webhook. */
-export type WebhookEvent = "message.received" | "comment.received";
+export type WebhookEvent = "message.received" | "message.sent" | "comment.received";
+
+export const WEBHOOK_EVENTS: WebhookEvent[] = [
+  "message.received",
+  // Tells us when a person replied outside ZernFlow, so the bot can step back
+  "message.sent",
+  "comment.received",
+];
 
 export interface EnsureWebhookOptions {
   /** Public base URL of this Zernflow deployment (e.g. NEXT_PUBLIC_APP_URL). */
@@ -131,12 +138,17 @@ export async function getOrCreateWorkspaceWebhookSecret(
   if (existing) return existing;
 
   const secret = generateWebhookSecret();
-  await supabase.from("workspaces").update({ webhook_secret: secret }).eq("id", workspaceId);
+  const { error } = await supabase
+    .from("workspaces")
+    .update({ webhook_secret: secret })
+    .eq("id", workspaceId);
+  // Registering a secret we failed to store would make every delivery fail.
+  if (error) throw new Error(`webhook secret could not be saved: ${error.message}`);
   return secret;
 }
 
 /**
- * Verifies an inbound webhook's HMAC-SHA256 signature (x-late-signature header)
+ * Verifies an inbound webhook's HMAC-SHA256 signature (X-Zernio-Signature header)
  * against the shared secret using a constant-time comparison.
  */
 export function verifyWebhookSignature(

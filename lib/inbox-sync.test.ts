@@ -37,6 +37,9 @@ function makeFakeSupabase(seed: {
           filters[col] = val;
           return builder;
         },
+        in() {
+          return builder;
+        },
         single() {
           if (table === "contact_channels") {
             const contactId =
@@ -321,20 +324,42 @@ describe("backfillInboxConversations", () => {
     });
   });
 
-  it("hard-caps pagination at 4 pages per channel", async () => {
+  it("imports every page, not just the first few", async () => {
     const fake = makeFakeSupabase({});
     const z = fakeZernio([
-      { data: [conv("c1")], pagination: { hasMore: true, nextCursor: "next" } },
+      ...Array.from({ length: 9 }, (_, i) => ({
+        data: [conv(`c${i}`)],
+        pagination: { hasMore: true, nextCursor: `cur-${i}` },
+      })),
+      { data: [conv("last")], pagination: { hasMore: false, nextCursor: null } },
     ]);
 
-    await backfillInboxConversations({
+    const res = await backfillInboxConversations({
       supabase: fake.client,
       zernio: z.client,
       workspaceId: "ws-1",
       channels: [channel],
     });
 
-    expect(z.list).toHaveBeenCalledTimes(4);
+    expect(z.list).toHaveBeenCalledTimes(10);
+    expect(res.complete).toBe(true);
+  });
+
+  it("stops at its time budget and says the import is incomplete", async () => {
+    const fake = makeFakeSupabase({});
+    const z = fakeZernio([
+      { data: [conv("c1")], pagination: { hasMore: true, nextCursor: "next" } },
+    ]);
+
+    const res = await backfillInboxConversations({
+      supabase: fake.client,
+      zernio: z.client,
+      workspaceId: "ws-1",
+      channels: [channel],
+      budgetMs: -1,
+    });
+
+    expect(res).toEqual({ imported: 0, complete: false });
   });
 
   it("skips items without an id or participantId", async () => {

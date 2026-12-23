@@ -1,21 +1,15 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { Search, MessageSquare } from "lucide-react";
-import { createClient } from "@/lib/supabase/client";
+import { Search, MessageSquare, Loader2, Hand, BotOff } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { isAutomationPaused } from "@/lib/automation-state";
 import { PlatformIcon } from "@/components/platform-icon";
-import type { Database, Platform, ConversationStatus } from "@/lib/types/database";
+import type { Conversation, InboxFilter } from "@/components/inbox/shared";
 
-type Conversation = Database["public"]["Tables"]["conversations"]["Row"] & {
-  contacts: Database["public"]["Tables"]["contacts"]["Row"] | null;
-};
-
-function formatTime(dateStr: string | null): string {
-  if (!dateStr) return "";
+function formatTime(dateStr: string | null, now: number): string {
+  if (!dateStr || !now) return "";
   const date = new Date(dateStr);
-  const now = new Date();
-  const diffMs = now.getTime() - date.getTime();
+  const diffMs = now - date.getTime();
   const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
 
   if (diffDays === 0) {
@@ -28,96 +22,42 @@ function formatTime(dateStr: string | null): string {
   return date.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
+const ATTENTION_FILTERS = [
+  { value: "needs_human", label: "Needs a person", icon: Hand },
+  { value: "paused", label: "Bot paused", icon: BotOff },
+] as const;
+
 export function ConversationList({
-  conversations: initialConversations,
-  workspaceId,
+  conversations,
+  filter,
+  onFilterChange,
   selectedId,
   onSelect,
+  now,
+  loading,
+  error,
+  hasMore,
+  onLoadMore,
 }: {
   conversations: Conversation[];
-  workspaceId: string;
+  filter: InboxFilter;
+  onFilterChange: (change: Partial<InboxFilter>) => void;
   selectedId: string | null;
   onSelect: (conversation: Conversation) => void;
+  now: number;
+  loading: boolean;
+  error: string | null;
+  hasMore: boolean;
+  onLoadMore: () => void;
 }) {
-  const [conversations, setConversations] = useState(initialConversations);
-  const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState<ConversationStatus | "all">("open");
-  // Relative timestamps depend on the client's clock/locale, which differ from the
-  // server's during SSR and trigger a hydration mismatch (React #418, which crashes
-  // the inbox in production). Defer time rendering until after mount so the server
-  // and the first client render agree.
-  const [mounted, setMounted] = useState(false);
-  useEffect(() => setMounted(true), []);
-
-  useEffect(() => {
-    setConversations(initialConversations);
-  }, [initialConversations]);
-
-  // Subscribe to conversation updates via Realtime
-  useEffect(() => {
-    const supabase = createClient();
-
-    const channel = supabase
-      .channel("conversations-updates")
-      .on(
-        "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "conversations",
-          filter: `workspace_id=eq.${workspaceId}`,
-        },
-        async (payload) => {
-          if (payload.eventType === "UPDATE") {
-            const updated = payload.new as Database["public"]["Tables"]["conversations"]["Row"];
-            setConversations((prev) =>
-              prev
-                .map((c) => (c.id === updated.id ? { ...c, ...updated } : c))
-                .sort((a, b) => {
-                  const aTime = a.last_message_at ?? a.created_at;
-                  const bTime = b.last_message_at ?? b.created_at;
-                  return new Date(bTime).getTime() - new Date(aTime).getTime();
-                })
-            );
-          } else if (payload.eventType === "INSERT") {
-            const inserted = payload.new as Database["public"]["Tables"]["conversations"]["Row"];
-            // Fetch full conversation with contact
-            const { data } = await supabase
-              .from("conversations")
-              .select("*, contacts(*)")
-              .eq("id", inserted.id)
-              .single();
-            if (data) {
-              setConversations((prev) => [data as Conversation, ...prev]);
-            }
-          }
-        }
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [workspaceId]);
-
-  const filtered = conversations.filter((c) => {
-    if (statusFilter !== "all" && c.status !== statusFilter) return false;
-    if (search) {
-      const name = c.contacts?.display_name?.toLowerCase() ?? "";
-      const preview = c.last_message_preview?.toLowerCase() ?? "";
-      const q = search.toLowerCase();
-      if (!name.includes(q) && !preview.includes(q)) return false;
-    }
-    return true;
-  });
-
   return (
     <div className="flex h-full flex-col border-r border-border bg-background">
       {/* Header */}
       <div className="flex h-14 items-center justify-between border-b border-border px-4">
         <h2 className="text-sm font-semibold">Inbox</h2>
         <span className="text-xs text-muted-foreground">
-          {filtered.length} conversation{filtered.length !== 1 ? "s" : ""}
+          {conversations.length}
+          {hasMore ? "+" : ""} conversation{conversations.length !== 1 ? "s" : ""}
         </span>
       </div>
 
@@ -128,8 +68,8 @@ export function ConversationList({
           <input
             type="text"
             placeholder="Search conversations..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            value={filter.search}
+            onChange={(e) => onFilterChange({ search: e.target.value })}
             className="w-full rounded-lg border border-input bg-background py-2 pl-9 pr-3 text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
           />
         </div>
@@ -140,10 +80,10 @@ export function ConversationList({
         {(["all", "open", "closed", "snoozed"] as const).map((status) => (
           <button
             key={status}
-            onClick={() => setStatusFilter(status)}
+            onClick={() => onFilterChange({ status })}
             className={cn(
               "rounded-md px-2.5 py-1 text-xs font-medium capitalize transition-colors",
-              statusFilter === status
+              filter.status === status
                 ? "bg-primary text-primary-foreground"
                 : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
             )}
@@ -153,15 +93,45 @@ export function ConversationList({
         ))}
       </div>
 
+      {/* Attention filter */}
+      <div className="flex gap-1 px-3 pb-2">
+        {ATTENTION_FILTERS.map(({ value, label, icon: Icon }) => {
+          const active = filter.attention === value;
+          return (
+            <button
+              key={value}
+              onClick={() => onFilterChange({ attention: active ? "any" : value })}
+              aria-pressed={active}
+              className={cn(
+                "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition-colors",
+                active
+                  ? "border-primary bg-primary/10 text-primary"
+                  : "border-border text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+              )}
+            >
+              <Icon className="h-3 w-3" />
+              {label}
+            </button>
+          );
+        })}
+      </div>
+
       {/* Conversation list */}
       <div className="flex-1 overflow-y-auto">
-        {filtered.length === 0 ? (
+        {error && (
+          <p className="px-3 py-2 text-center text-xs text-destructive">{error}</p>
+        )}
+        {conversations.length === 0 && loading ? (
+          <div className="flex justify-center py-12">
+            <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+          </div>
+        ) : conversations.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-12 text-center">
             <MessageSquare className="h-8 w-8 text-muted-foreground/50" />
             <p className="mt-2 text-sm text-muted-foreground">No conversations found</p>
           </div>
         ) : (
-          filtered.map((conversation) => (
+          conversations.map((conversation) => (
             <button
               key={conversation.id}
               onClick={() => onSelect(conversation)}
@@ -202,22 +172,45 @@ export function ConversationList({
                     suppressHydrationWarning
                     className="flex-shrink-0 text-[11px] text-muted-foreground"
                   >
-                    {mounted ? formatTime(conversation.last_message_at) : ""}
+                    {formatTime(conversation.last_message_at, now)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
                   <p className="mt-0.5 truncate text-xs text-muted-foreground">
                     {conversation.last_message_preview ?? "No messages yet"}
                   </p>
+                  <span className="ml-2 flex flex-shrink-0 items-center gap-1">
+                  {conversation.needs_human ? (
+                    <Hand
+                      className="h-3.5 w-3.5 text-orange-600"
+                      aria-label="Needs a person"
+                    />
+                  ) : isAutomationPaused(conversation, now) ? (
+                    <BotOff
+                      className="h-3.5 w-3.5 text-muted-foreground"
+                      aria-label="Bot paused"
+                    />
+                  ) : null}
                   {conversation.unread_count > 0 && (
-                    <span className="ml-2 flex h-5 min-w-5 flex-shrink-0 items-center justify-center rounded-full bg-primary px-1.5 text-[10px] font-bold text-primary-foreground">
+                    <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-primary px-1.5 text-[10px] font-bold text-primary-foreground">
                       {conversation.unread_count}
                     </span>
                   )}
+                  </span>
                 </div>
               </div>
             </button>
           ))
+        )}
+        {hasMore && (
+          <button
+            onClick={onLoadMore}
+            disabled={loading}
+            className="flex w-full items-center justify-center gap-2 py-3 text-xs font-medium text-primary hover:bg-accent/50 disabled:opacity-50"
+          >
+            {loading && <Loader2 className="h-3 w-3 animate-spin" />}
+            {loading ? "Loading..." : "Load more"}
+          </button>
         )}
       </div>
     </div>

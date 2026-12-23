@@ -131,10 +131,14 @@ export function ChannelsView({
         conversationsImported = 0,
         failed = [],
         skipped = [],
+        webhookError,
+        importComplete = true,
       } = data.synced;
       const nothingChanged =
         created === 0 && updated === 0 && deactivated === 0 && conversationsImported === 0;
-      if (failed.length > 0) {
+      if (webhookError) {
+        setSyncMessage(`Messages will not arrive: the webhook could not be registered (${webhookError})`);
+      } else if (failed.length > 0) {
         setSyncMessage(`Could not save some channels: ${failed.join("; ")}`);
       } else if (nothingChanged && syncedChannels.length === 0 && skipped.length > 0) {
         setSyncMessage(
@@ -148,9 +152,11 @@ export function ChannelsView({
         if (updated > 0) parts.push(`${updated} updated`);
         if (deactivated > 0) parts.push(`${deactivated} deactivated`);
         if (conversationsImported > 0) parts.push(`${conversationsImported} conversations imported`);
+        if (!importComplete) parts.push("more history left, press Sync again");
         setSyncMessage(parts.join(", "));
       }
-      setTimeout(() => setSyncMessage(null), failed.length > 0 ? 10000 : 4000);
+      const important = failed.length > 0 || webhookError || !importComplete;
+      setTimeout(() => setSyncMessage(null), important ? 15000 : 4000);
     } catch {
       setSyncMessage("Failed to sync. Check your connection.");
     } finally {

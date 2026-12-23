@@ -1,101 +1,119 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@/lib/supabase/server";
-import { BUILDER_TRIGGER_TYPES, buildDesiredTriggers } from "@/lib/flow-triggers";
+import { apiContext, apiError, isErrorResponse } from "@/lib/api";
+import { createServiceClient } from "@/lib/supabase/server";
+import { buildDesiredTriggers, isBuilderTrigger } from "@/lib/flow-triggers";
+import { validateFlow } from "@/lib/flow-engine/graph";
 
-export async function POST(
-  _request: NextRequest,
-  { params }: { params: Promise<{ flowId: string }> }
-) {
+type Params = { params: Promise<{ flowId: string }> };
+
+/** POST: makes the saved draft live. */
+export async function POST(_request: NextRequest, { params }: Params) {
   const { flowId } = await params;
-  const supabase = await createClient();
+  const ctx = await apiContext();
+  if (isErrorResponse(ctx)) return ctx;
+  const { supabase, workspace, userId } = ctx;
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user)
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
-  const { data: membership } = await supabase
-    .from("workspace_members")
-    .select("workspace_id")
-    .eq("user_id", user.id)
-    .limit(1)
-    .single();
-
-  if (!membership)
-    return NextResponse.json({ error: "No workspace" }, { status: 404 });
-
-  // Get current flow
-  const { data: flow, error } = await supabase
+  const { data: flow } = await supabase
     .from("flows")
     .select("*")
     .eq("id", flowId)
-    .eq("workspace_id", membership.workspace_id)
-    .single();
+    .eq("workspace_id", workspace.id)
+    .maybeSingle();
+  if (!flow) return apiError("Flow not found", 404);
 
-  if (error || !flow)
-    return NextResponse.json(
-      { error: error?.message || "Flow not found" },
-      { status: 404 }
-    );
+  const { data: rows, error: triggersError } = await supabase
+    .from("triggers")
+    .select("id, channel_id, config")
+    .eq("flow_id", flowId);
+  if (triggersError) return apiError(triggersError.message, 500);
+  // Rules made on the Growth page have no trigger node; publishing leaves them alone.
+  const outdated = (rows ?? []).filter(isBuilderTrigger);
+  const hasOtherTriggers = (rows ?? []).length > outdated.length;
 
-  // Update flow status to published and increment version
-  const newVersion = flow.version + 1;
-  await supabase
-    .from("flows")
-    .update({
-      status: "published",
-      published_at: new Date().toISOString(),
-      version: newVersion,
-    })
-    .eq("id", flowId);
+  const nodes = Array.isArray(flow.nodes) ? (flow.nodes as Array<Record<string, unknown>>) : [];
+  const problems = validateFlow(flow.nodes, flow.edges).filter(
+    (p) => !(hasOtherTriggers && !p.nodeId)
+  );
+  if (problems.length > 0) {
+    return apiError("Fix these problems before publishing", 422, { problems });
+  }
 
-  // Save version snapshot
-  await supabase.from("flow_versions").insert({
+  const desired = buildDesiredTriggers(nodes, flowId);
+  const channelIds = [...new Set(desired.flatMap((t) => (t.channel_id ? [t.channel_id] : [])))];
+  if (channelIds.length > 0) {
+    const { data: channels } = await supabase
+      .from("channels")
+      .select("id")
+      .eq("workspace_id", workspace.id)
+      .in("id", channelIds);
+    if ((channels ?? []).length < channelIds.length) {
+      return apiError("A trigger uses an account that is no longer connected", 422);
+    }
+  }
+
+  // The snapshot goes first: the engine runs the version flows.version points at.
+  const { data: latest } = await supabase
+    .from("flow_versions")
+    .select("version")
+    .eq("flow_id", flowId)
+    .order("version", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  const version = Math.max(flow.version, latest?.version ?? 0) + 1;
+  const { error: snapshotError } = await supabase.from("flow_versions").insert({
     flow_id: flowId,
-    version: newVersion,
+    version,
     nodes: flow.nodes,
     edges: flow.edges,
     viewport: flow.viewport,
     name: flow.name,
-    published_by: user.id,
+    published_by: userId,
   });
+  if (snapshotError) return apiError(`Could not publish: ${snapshotError.message}`, 500);
 
-  // Sync trigger rows from the flow's trigger nodes into the `triggers` table.
-  // The runtime matcher (lib/flow-engine/trigger-matcher.ts) reads triggers.config,
-  // but the builder only ever saved keywords into flows.nodes — so triggers configured
-  // in the UI never fired in production. Reconcile them here on publish. This includes
-  // `comment_keyword`: builder-created rows are workspace-wide (channel_id null), while
-  // Growth-tab rows are channel-scoped (channel_id set) and must survive republish —
-  // hence the null-channel guard on the delete below. A comment_keyword node with
-  // "also match in DMs" emits a second row typed `keyword` (see below), so both rows
-  // are reconciled together on every republish.
-  const flowNodes = Array.isArray(flow.nodes) ? (flow.nodes as Array<Record<string, unknown>>) : [];
-  const desiredTriggers = buildDesiredTriggers(flowNodes, flowId);
-
-  // Reconcile: clear the builder-managed trigger rows for this flow, then insert the
-  // fresh set derived from the current node graph (delete-and-reinsert keeps the table
-  // in sync with what was published and avoids duplicates on republish). Only
-  // null-channel rows are builder-managed; channel-scoped rows belong to the Growth tab.
-  await supabase
-    .from("triggers")
-    .delete()
-    .eq("flow_id", flowId)
-    .is("channel_id", null)
-    .in("type", [...BUILDER_TRIGGER_TYPES]);
-
-  if (desiredTriggers.length > 0) {
-    const { error: insertError } = await supabase.from("triggers").insert(desiredTriggers);
-    if (insertError) {
-      console.error("[publish] Failed to sync triggers from flow nodes:", insertError);
-    }
+  // New triggers in, then old ones out, so a failure never leaves the flow deaf.
+  if (desired.length > 0) {
+    const { error } = await supabase.from("triggers").insert(desired);
+    if (error) return apiError(`Could not publish the triggers: ${error.message}`, 500);
+  }
+  if (outdated.length > 0) {
+    const { error } = await supabase
+      .from("triggers")
+      .delete()
+      .in("id", outdated.map((t) => t.id));
+    if (error) return apiError(`Could not replace the old triggers: ${error.message}`, 500);
   }
 
-  // Activate any remaining triggers for this flow (e.g. comment_keyword managed elsewhere).
-  await supabase
-    .from("triggers")
-    .update({ is_active: true })
-    .eq("flow_id", flowId);
+  const { data: published, error } = await supabase
+    .from("flows")
+    .update({ status: "published", published_at: new Date().toISOString(), version })
+    .eq("id", flowId)
+    .select("*")
+    .single();
+  if (error) return apiError(`Could not publish: ${error.message}`, 500);
+  return NextResponse.json(published);
+}
 
-  return NextResponse.json({ ...flow, version: newVersion });
+/** DELETE: takes the flow offline and ends the runs that are in progress. */
+export async function DELETE(_request: NextRequest, { params }: Params) {
+  const { flowId } = await params;
+  const ctx = await apiContext();
+  if (isErrorResponse(ctx)) return ctx;
+  const { data: flow, error } = await ctx.supabase
+    .from("flows")
+    .update({ status: "draft" })
+    .eq("id", flowId)
+    .eq("workspace_id", ctx.workspace.id)
+    .select("id, status")
+    .maybeSingle();
+  if (error) return apiError(error.message, 500);
+  if (!flow) return apiError("Flow not found", 404);
+
+  const service = await createServiceClient();
+  await service
+    .from("flow_sessions")
+    .update({ status: "cancelled", waiting_for_input: false })
+    .eq("flow_id", flowId)
+    .eq("status", "active");
+  return NextResponse.json(flow);
 }

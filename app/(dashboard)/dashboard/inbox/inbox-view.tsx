@@ -1,37 +1,46 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { MessageSquare, RefreshCw, User } from "lucide-react";
 import { ConversationList } from "@/components/inbox/conversation-list";
 import { MessageThread } from "@/components/inbox/message-thread";
 import { ContactPanel } from "@/components/inbox/contact-panel";
+import type { Conversation, SavedReply } from "@/components/inbox/shared";
+import { useNow } from "@/components/inbox/use-now";
 import { createClient } from "@/lib/supabase/client";
 import { cn } from "@/lib/utils";
-import type { Database } from "@/lib/types/database";
-
-type Conversation = Database["public"]["Tables"]["conversations"]["Row"] & {
-  contacts: Database["public"]["Tables"]["contacts"]["Row"] | null;
-};
-type Message = Database["public"]["Tables"]["messages"]["Row"];
+import { useConversations } from "./use-conversations";
 
 export function InboxView({
-  conversations,
+  firstPage,
+  linkedConversation,
+  hasConversations,
   workspaceId,
+  savedReplies,
 }: {
-  conversations: Conversation[];
+  firstPage: Conversation[];
+  /** Opened from a link such as the contact page's. */
+  linkedConversation: Conversation | null;
+  hasConversations: boolean;
   workspaceId: string;
+  savedReplies: SavedReply[];
 }) {
   const router = useRouter();
-  const [selected, setSelected] = useState<Conversation | null>(null);
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [loadingMessages, setLoadingMessages] = useState(false);
+  const now = useNow();
+  const inbox = useConversations({ workspaceId, firstPage, linkedConversation, now });
+  const { rows, patchRow } = inbox;
+  const [selectedId, setSelectedId] = useState<string | null>(linkedConversation?.id ?? null);
   const [showContactPanel, setShowContactPanel] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+  // Unsent text belongs to its conversation, so it can never go to someone else.
+  const [drafts] = useState(() => new Map<string, string>());
+
+  const selected = rows.find((c) => c.id === selectedId) ?? null;
 
   // Imports conversations that already exist in Zernio (e.g. from before the
-  // webhook was registered), then refreshes the server-rendered list.
+  // webhook was registered), then reloads the list.
   async function handleSyncConversations() {
     setSyncing(true);
     setSyncError(null);
@@ -42,6 +51,7 @@ export function InboxView({
         setSyncError(data.error || "Sync failed");
         return;
       }
+      await inbox.reload();
       router.refresh();
     } catch {
       setSyncError("Failed to sync. Check your connection.");
@@ -50,65 +60,45 @@ export function InboxView({
     }
   }
 
-  // Keep selected conversation in sync when conversation list updates
-  const handleSelect = useCallback((c: Conversation) => {
-    setSelected(c);
-  }, []);
-
-  // Load messages when a conversation is selected
+  // An open conversation is read, also when messages arrive while it is open.
+  const unreadId = selected && selected.unread_count > 0 ? selected.id : null;
   useEffect(() => {
-    if (!selected) {
-      setMessages([]);
-      return;
+    if (!unreadId) return;
+    async function markRead() {
+      if (document.visibilityState !== "visible") return;
+      document.removeEventListener("visibilitychange", markRead);
+      const { error } = await createClient()
+        .from("conversations")
+        .update({ unread_count: 0 })
+        .eq("id", unreadId!);
+      if (error) console.error("Failed to mark as read:", error);
+      else patchRow(unreadId!, { unread_count: 0 });
     }
-
-    async function loadMessages() {
-      setLoadingMessages(true);
-      try {
-        const res = await fetch(
-          `/api/v1/messages?conversationId=${selected!.id}`
-        );
-        if (res.ok) {
-          const data = await res.json();
-          setMessages(data ?? []);
-        } else {
-          console.error("Failed to load messages:", res.status);
-          setMessages([]);
-        }
-      } catch (err) {
-        console.error("Failed to load messages:", err);
-        setMessages([]);
-      } finally {
-        setLoadingMessages(false);
-      }
-
-      // Mark as read
-      if (selected!.unread_count > 0) {
-        const supabase = createClient();
-        await supabase
-          .from("conversations")
-          .update({ unread_count: 0 })
-          .eq("id", selected!.id);
-      }
-    }
-
-    loadMessages();
-  }, [selected?.id]);
+    document.addEventListener("visibilitychange", markRead);
+    void markRead();
+    return () => document.removeEventListener("visibilitychange", markRead);
+  }, [unreadId, patchRow]);
 
   return (
     <div className="flex h-full">
       {/* Left panel: Conversation list */}
       <div className="w-80 flex-shrink-0">
         <ConversationList
-          conversations={conversations}
-          workspaceId={workspaceId}
-          selectedId={selected?.id ?? null}
-          onSelect={handleSelect}
+          conversations={inbox.visible}
+          filter={inbox.filter}
+          onFilterChange={inbox.setFilter}
+          selectedId={selectedId}
+          onSelect={(c) => setSelectedId(c.id)}
+          now={now}
+          loading={inbox.loading}
+          error={inbox.error}
+          hasMore={inbox.hasMore}
+          onLoadMore={inbox.loadMore}
         />
       </div>
 
       {/* Center panel: Message thread */}
-      <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* Toggle contact panel button */}
         {selected && !showContactPanel && (
           <div className="flex shrink-0 justify-end border-b border-border px-2 py-1">
@@ -123,7 +113,7 @@ export function InboxView({
           </div>
         )}
         <div className="min-h-0 flex-1">
-          {conversations.length === 0 ? (
+          {!hasConversations && rows.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center px-6 text-center">
               <MessageSquare className="h-10 w-10 text-muted-foreground/40" />
               <p className="mt-3 text-sm font-medium text-muted-foreground">
@@ -145,15 +135,27 @@ export function InboxView({
                 <p className="mt-2 text-xs text-destructive">{syncError}</p>
               )}
             </div>
-          ) : loadingMessages && selected ? (
-            <div className="flex h-full items-center justify-center">
-              <div className="h-6 w-6 animate-spin rounded-full border-2 border-muted-foreground border-t-transparent" />
-            </div>
-          ) : (
+          ) : selected ? (
+            // The key gives every conversation its own thread: nothing loaded
+            // for one contact can show up under another.
             <MessageThread
+              key={selected.id}
               conversation={selected}
-              messages={messages}
+              savedReplies={savedReplies}
+              drafts={drafts}
+              now={now}
+              onChange={(change) => patchRow(selected.id, change)}
             />
+          ) : (
+            <div className="flex h-full flex-col items-center justify-center bg-background text-center">
+              <MessageSquare className="h-12 w-12 text-muted-foreground/30" />
+              <h3 className="mt-4 text-sm font-medium text-muted-foreground">
+                Select a conversation
+              </h3>
+              <p className="mt-1 text-xs text-muted-foreground/70">
+                Choose a conversation from the list to view messages
+              </p>
+            </div>
           )}
         </div>
       </div>

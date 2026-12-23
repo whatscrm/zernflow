@@ -44,6 +44,7 @@ export const getWorkspace = cache(async () => {
     .from("workspace_members")
     .select("workspace_id, role, workspaces(*)")
     .eq("user_id", user.id)
+    .order("created_at")
     .limit(1)
     .single();
 

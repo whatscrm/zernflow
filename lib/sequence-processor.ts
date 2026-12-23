@@ -1,213 +1,128 @@
-import { createServiceClient } from "@/lib/supabase/server";
-import { createZernioClient } from "@/lib/zernio-client";
-import type { SequenceStep } from "@/lib/types/database";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type { Database, SequenceStep } from "@/lib/types/database";
+import { sendMessage } from "@/lib/outbound";
+import { stepDueAt } from "@/lib/sequence-enrollment";
+import { interpolateDeep, firstNameOf } from "@/lib/flow-engine/variables";
 
-/**
- * Process all sequence enrollments that are due.
- * Called by the cron endpoint every 30-60 seconds.
- */
-export async function processSequenceSteps() {
-  const supabase = await createServiceClient();
+type Client = SupabaseClient<Database>;
+type Enrollment = Database["public"]["Tables"]["sequence_enrollments"]["Row"] & {
+  sequences: { workspace_id: string; steps: unknown; status: string } | null;
+};
 
-  // Fetch enrollments that are due
-  const { data: enrollments, error } = await supabase
-    .from("sequence_enrollments")
-    .select("*, sequences(*)")
-    .eq("status", "active")
-    .lte("next_step_at", new Date().toISOString())
-    .limit(50);
+/** A claim this old belongs to a run that died. */
+const STALE_CLAIM_MS = 5 * 60_000;
+/** Try again later while a teammate is talking to the contact. */
+const PAUSED_RETRY_MS = 3_600_000;
+const BATCH = 50;
 
-  if (error || !enrollments) {
-    console.error("Failed to fetch sequence enrollments:", error);
-    return { processed: 0, failed: 0 };
-  }
-
+/** Sends every sequence step that is due. */
+export async function processSequenceSteps(supabase: Client, deadline = Date.now() + 45_000) {
   let processed = 0;
   let failed = 0;
 
-  for (const enrollment of enrollments) {
-    try {
-      await processEnrollment(supabase, enrollment);
-      processed++;
-    } catch (err) {
-      console.error(
-        `Failed to process enrollment ${enrollment.id}:`,
-        err instanceof Error ? err.message : err
-      );
-      failed++;
+  while (Date.now() < deadline) {
+    const now = new Date();
+    const stale = new Date(now.getTime() - STALE_CLAIM_MS).toISOString();
+    const { data, error } = await supabase
+      .from("sequence_enrollments")
+      // Paused sequences keep their contacts and go on where they were.
+      .select("*, sequences!inner(workspace_id, steps, status)")
+      .eq("status", "active")
+      .eq("sequences.status", "active")
+      .lte("next_step_at", now.toISOString())
+      .or(`claimed_at.is.null,claimed_at.lt.${stale}`)
+      .order("next_step_at")
+      .limit(BATCH);
+    if (error) {
+      console.error("Failed to fetch sequence enrollments:", error);
+      break;
+    }
+    if (!data?.length) break;
+
+    for (const enrollment of data as unknown as Enrollment[]) {
+      if (Date.now() >= deadline) break;
+      if (!(await claim(supabase, enrollment, stale))) continue;
+      try {
+        await runStep(supabase, enrollment);
+        processed++;
+      } catch (err) {
+        // The claim stays, so the step is retried once it goes stale.
+        console.error(`Sequence enrollment ${enrollment.id} failed:`, err);
+        failed++;
+      }
     }
   }
-
-  return { processed, failed, total: enrollments.length };
+  return { processed, failed };
 }
 
-async function processEnrollment(
-  supabase: Awaited<ReturnType<typeof createServiceClient>>,
-  enrollment: {
-    id: string;
-    sequence_id: string;
-    contact_id: string;
-    channel_id: string;
-    current_step_index: number;
-    sequences: {
-      id: string;
-      workspace_id: string;
-      steps: unknown;
-      status: string;
-    } | null;
-  }
-) {
-  const sequence = enrollment.sequences;
-  if (!sequence || sequence.status !== "active") {
-    // Sequence was paused/deleted, cancel enrollment
-    await supabase
-      .from("sequence_enrollments")
-      .update({ status: "cancelled" })
-      .eq("id", enrollment.id);
-    return;
-  }
-
-  const steps = (sequence.steps as SequenceStep[]) || [];
-  const stepIndex = enrollment.current_step_index;
-
-  if (stepIndex >= steps.length) {
-    // No more steps, complete the enrollment
-    await supabase
-      .from("sequence_enrollments")
-      .update({
-        status: "completed",
-        completed_at: new Date().toISOString(),
-      })
-      .eq("id", enrollment.id);
-    return;
-  }
-
-  const currentStep = steps[stepIndex];
-
-  if (currentStep.type === "message") {
-    await sendSequenceMessage(
-      supabase,
-      sequence.workspace_id,
-      enrollment.contact_id,
-      enrollment.channel_id,
-      currentStep.content || ""
-    );
-  }
-  // Delay steps don't need action; they just waited until next_step_at
-
-  // Advance to next step
-  const nextIndex = stepIndex + 1;
-
-  if (nextIndex >= steps.length) {
-    // Completed
-    await supabase
-      .from("sequence_enrollments")
-      .update({
-        current_step_index: nextIndex,
-        status: "completed",
-        completed_at: new Date().toISOString(),
-        next_step_at: null,
-      })
-      .eq("id", enrollment.id);
-    return;
-  }
-
-  // Calculate next_step_at based on the next step
-  const nextStep = steps[nextIndex];
-  let nextStepAt: string;
-
-  if (nextStep.type === "delay" && nextStep.delayMinutes) {
-    nextStepAt = new Date(
-      Date.now() + nextStep.delayMinutes * 60 * 1000
-    ).toISOString();
-  } else {
-    // Next step is a message, execute it on the next cron tick
-    nextStepAt = new Date().toISOString();
-  }
-
-  await supabase
+/** Overlapping cron runs must not both send the same step. */
+async function claim(supabase: Client, enrollment: Enrollment, stale: string) {
+  const { data } = await supabase
     .from("sequence_enrollments")
-    .update({
-      current_step_index: nextIndex,
-      next_step_at: nextStepAt,
-    })
-    .eq("id", enrollment.id);
+    .update({ claimed_at: new Date().toISOString() })
+    .eq("id", enrollment.id)
+    .eq("status", "active")
+    .eq("current_step_index", enrollment.current_step_index)
+    .or(`claimed_at.is.null,claimed_at.lt.${stale}`)
+    .select("id");
+  return !!data?.length;
 }
 
-async function sendSequenceMessage(
-  supabase: Awaited<ReturnType<typeof createServiceClient>>,
-  workspaceId: string,
-  contactId: string,
-  channelId: string,
-  text: string
-) {
-  // Get workspace API key
-  const { data: workspace } = await supabase
-    .from("workspaces")
-    .select("late_api_key_encrypted")
-    .eq("id", workspaceId)
-    .single();
+async function runStep(supabase: Client, enrollment: Enrollment) {
+  const steps = (enrollment.sequences?.steps as SequenceStep[] | null) ?? [];
+  const index = enrollment.current_step_index;
+  const step = steps[index];
 
-  if (!workspace?.late_api_key_encrypted) {
-    console.error("No Zernio API key for workspace:", workspaceId);
-    return;
-  }
+  const update = async (
+    values: Database["public"]["Tables"]["sequence_enrollments"]["Update"]
+  ) => {
+    const { error } = await supabase
+      .from("sequence_enrollments")
+      .update({ ...values, claimed_at: null })
+      .eq("id", enrollment.id)
+      .eq("status", "active");
+    if (error) throw new Error(error.message);
+  };
 
-  const zernio = createZernioClient(workspace.late_api_key_encrypted);
+  if (step?.type === "message" && step.content?.trim()) {
+    const { data: conversation } = await supabase
+      .from("conversations")
+      .select("id, contacts(display_name)")
+      .eq("contact_id", enrollment.contact_id)
+      .eq("channel_id", enrollment.channel_id)
+      .maybeSingle();
+    if (!conversation) return update({ status: "cancelled" });
 
-  // Get channel's late_account_id
-  const { data: channel } = await supabase
-    .from("channels")
-    .select("late_account_id")
-    .eq("id", channelId)
-    .single();
-
-  if (!channel?.late_account_id) {
-    console.error("No late_account_id for channel:", channelId);
-    return;
-  }
-
-  // Get conversation for this contact + channel
-  const { data: conversation } = await supabase
-    .from("conversations")
-    .select("id, late_conversation_id")
-    .eq("contact_id", contactId)
-    .eq("channel_id", channelId)
-    .single();
-
-  if (!conversation?.late_conversation_id) {
-    console.error(
-      "No conversation found for contact:",
-      contactId,
-      "channel:",
-      channelId
-    );
-    return;
-  }
-
-  try {
-    const response = await zernio.messages.sendInboxMessage({
-      path: { conversationId: conversation.late_conversation_id },
-      body: { accountId: channel.late_account_id, message: text },
+    const name = (conversation.contacts as unknown as { display_name: string | null } | null)
+      ?.display_name;
+    const result = await sendMessage(supabase, {
+      conversationId: conversation.id,
+      content: interpolateDeep(
+        { text: step.content },
+        { name: name ?? "", first_name: firstNameOf(name) ?? "" }
+      ),
+      kind: "unprompted",
     });
-
-    // Store outbound message
-    await supabase.from("messages").insert({
-      conversation_id: conversation.id,
-      direction: "outbound",
-      text,
-      status: "sent",
-      platform_message_id: response.data?.data?.messageId || null,
-    });
-  } catch (err) {
-    console.error("Failed to send sequence message:", err);
-
-    // Store failed message
-    await supabase.from("messages").insert({
-      conversation_id: conversation.id,
-      direction: "outbound",
-      text,
-      status: "failed",
-    });
+    if (result.status === "refused") {
+      const temporary = result.reason === "paused" || result.reason === "automation_off";
+      return update(
+        temporary
+          ? { next_step_at: new Date(Date.now() + PAUSED_RETRY_MS).toISOString() }
+          : { status: "cancelled" }
+      );
+    }
+    if (result.status === "failed") return update({ status: "cancelled" });
   }
+
+  const next = index + 1;
+  return update(
+    next >= steps.length
+      ? {
+          current_step_index: next,
+          status: "completed",
+          completed_at: new Date().toISOString(),
+          next_step_at: null,
+        }
+      : { current_step_index: next, next_step_at: stepDueAt(steps[next]) }
+  );
 }

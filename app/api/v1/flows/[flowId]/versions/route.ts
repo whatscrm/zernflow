@@ -1,27 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@/lib/supabase/server";
+import { apiContext, apiError, isErrorResponse } from "@/lib/api";
 
 export async function GET(
   _request: NextRequest,
   { params }: { params: Promise<{ flowId: string }> }
 ) {
   const { flowId } = await params;
-  const supabase = await createClient();
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user)
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
-  const { data: versions, error } = await supabase
+  const ctx = await apiContext();
+  if (isErrorResponse(ctx)) return ctx;
+  const { data: versions, error } = await ctx.supabase
     .from("flow_versions")
-    .select("id, version, name, published_by, created_at")
+    .select("id, version, name, published_by, created_at, flows!inner(workspace_id)")
     .eq("flow_id", flowId)
+    .eq("flows.workspace_id", ctx.workspace.id)
     .order("version", { ascending: false });
-
-  if (error)
-    return NextResponse.json({ error: error.message }, { status: 500 });
-
-  return NextResponse.json(versions || []);
+  if (error) return apiError(error.message, 500);
+  return NextResponse.json((versions ?? []).map(({ flows: _flow, ...version }) => version));
 }

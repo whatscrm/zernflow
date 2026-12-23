@@ -1,7 +1,7 @@
 "use server";
 
 import { cookies } from "next/headers";
-import { createClient } from "@/lib/supabase/server";
+import { createClient, createServiceClient } from "@/lib/supabase/server";
 import { WORKSPACE_COOKIE } from "@/lib/workspace";
 
 export async function switchWorkspace(workspaceId: string) {
@@ -45,12 +45,14 @@ export async function createWorkspace(name: string) {
   const trimmed = name.trim();
   if (!trimmed) return { error: "Name is required" };
 
-  const slug = trimmed
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "");
+  // Slugs are unique across all workspaces; two "Acme" must both be possible.
+  const base = trimmed.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  const slug = `${base || "workspace"}-${crypto.randomUUID().slice(0, 8)}`;
 
-  const { data: workspace, error } = await supabase
+  // Nobody is a member of a workspace that doesn't exist yet, so row-level
+  // security would reject both inserts for the user's own client.
+  const service = await createServiceClient();
+  const { data: workspace, error } = await service
     .from("workspaces")
     .insert({ name: trimmed, slug })
     .select("id")
@@ -61,11 +63,15 @@ export async function createWorkspace(name: string) {
   }
 
   // Add user as owner
-  await supabase.from("workspace_members").insert({
+  const { error: memberError } = await service.from("workspace_members").insert({
     workspace_id: workspace.id,
     user_id: user.id,
     role: "owner",
   });
+  if (memberError) {
+    await service.from("workspaces").delete().eq("id", workspace.id);
+    return { error: memberError.message };
+  }
 
   // Switch to new workspace
   const cookieStore = await cookies();

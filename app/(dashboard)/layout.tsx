@@ -22,7 +22,8 @@ export default async function DashboardLayout({
 
   return (
     <div className="flex h-screen">
-      <Sidebar workspace={workspace} user={user} workspaces={workspaces} />
+      {/* Only what the sidebar shows: the full row holds API keys. */}
+      <Sidebar workspace={{ id: workspace.id, name: workspace.name }} user={user} workspaces={workspaces} />
       <main className="min-h-0 flex-1 overflow-hidden">{children}</main>
     </div>
   );

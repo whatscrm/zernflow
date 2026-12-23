@@ -3,8 +3,9 @@
 const POPULAR_MODELS = [
   { id: "openai/gpt-4o-mini", label: "GPT-4o Mini" },
   { id: "openai/gpt-4o", label: "GPT-4o" },
-  { id: "anthropic/claude-sonnet-4-5-20250929", label: "Claude Sonnet 4.5" },
-  { id: "google/gemini-2.0-flash", label: "Gemini 2.0 Flash" },
+  { id: "anthropic/claude-sonnet-4.6", label: "Claude Sonnet 4.6" },
+  { id: "anthropic/claude-haiku-4.5", label: "Claude Haiku 4.5" },
+  { id: "google/gemini-2.5-flash", label: "Gemini 2.5 Flash" },
 ];
 
 interface AiResponsePanelData {
@@ -14,6 +15,9 @@ interface AiResponsePanelData {
   maxTokens?: number;
   contextMessages?: number;
   sendDirectly?: boolean;
+  knowledge?: string;
+  handoff?: boolean;
+  handoffMessage?: string;
   [key: string]: unknown;
 }
 
@@ -24,7 +28,7 @@ interface AiResponsePanelProps {
 
 export function AiResponsePanel({ data: rawData, onChange }: AiResponsePanelProps) {
   const data = rawData as AiResponsePanelData;
-  const currentModel = data.model || "openai/gpt-4o-mini";
+  const currentModel = data.model ?? "openai/gpt-4o-mini";
 
   return (
     <div className="space-y-4">
@@ -43,6 +47,50 @@ export function AiResponsePanel({ data: rawData, onChange }: AiResponsePanelProp
         <p className="mt-1 text-[11px] text-muted-foreground/60">
           Instructions for how the AI should behave and respond.
         </p>
+      </div>
+
+      {/* Knowledge */}
+      <div>
+        <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
+          Business facts
+        </label>
+        <textarea
+          value={data.knowledge || ""}
+          onChange={(e) => onChange({ ...data, knowledge: e.target.value })}
+          placeholder={"Shipping takes 3-5 days.\nReturns within 30 days.\nThe Starter kit costs $49."}
+          rows={6}
+          className="w-full resize-y rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+        />
+        <p className="mt-1 text-[11px] text-muted-foreground/60">
+          Prices, policies, links and FAQs. The AI is told to use only these and
+          not to invent others.
+        </p>
+      </div>
+
+      {/* Handoff */}
+      <div>
+        <label className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+          <input
+            type="checkbox"
+            checked={data.handoff ?? true}
+            onChange={(e) => onChange({ ...data, handoff: e.target.checked })}
+            className="h-3.5 w-3.5 rounded border-border text-blue-500 focus:ring-blue-500"
+          />
+          Hand over to a person when unsure
+        </label>
+        <p className="mt-1 text-[11px] text-muted-foreground/60">
+          When the customer asks for a person, is upset, or needs something the
+          AI can&apos;t answer, automation stops and your team takes over.
+        </p>
+        {(data.handoff ?? true) && (
+          <textarea
+            value={data.handoffMessage || ""}
+            onChange={(e) => onChange({ ...data, handoffMessage: e.target.value })}
+            placeholder="Message to the customer (optional): A teammate will get back to you soon."
+            rows={2}
+            className="mt-2 w-full resize-y rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground/60 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+          />
+        )}
       </div>
 
       {/* Model */}

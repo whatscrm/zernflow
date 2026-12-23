@@ -20,19 +20,42 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase/client";
+import type { GlobalKeyword, GlobalKeywordAction } from "@/lib/keywords";
+import type { BusinessHours } from "@/lib/automation-state";
+import {
+  AutomationSection,
+  BusinessHoursSection,
+  KnowledgeSection,
+  SavedRepliesSection,
+  type SavedReply,
+} from "./automation-sections";
 
 interface WorkspaceSettings {
   id: string;
   name: string;
   hasApiKey: boolean;
   hasAiKey: boolean;
-  globalKeywords: string[];
+  globalKeywords: GlobalKeyword[];
+  automationEnabled: boolean;
+  humanPauseHours: number;
+  aiKnowledge: string;
+  businessHours: BusinessHours | null;
+  savedReplies: SavedReply[];
+  /** Last time the scheduler ran, if ever. */
+  schedulerLastRun: string | null;
 }
+
+const KEYWORD_ACTIONS: Array<{ value: GlobalKeywordAction; label: string }> = [
+  { value: "human", label: "Hand over to a person" },
+  { value: "unsubscribe", label: "Opt out" },
+  { value: "subscribe", label: "Opt back in" },
+];
 
 interface TestResult {
   success: boolean;
   accountCount?: number;
   error?: string;
+  warning?: string;
 }
 
 export function SettingsView({
@@ -45,8 +68,15 @@ export function SettingsView({
   const [showApiKey, setShowApiKey] = useState(false);
   const [aiKey, setAiKey] = useState("");
   const [showAiKey, setShowAiKey] = useState(false);
-  const [keywords, setKeywords] = useState<string[]>(workspace.globalKeywords);
+  // Words saved before actions existed never did anything; "human" is offered for them.
+  const [keywords, setKeywords] = useState<GlobalKeyword[]>(workspace.globalKeywords);
   const [newKeyword, setNewKeyword] = useState("");
+  const [newAction, setNewAction] = useState<GlobalKeywordAction>("human");
+  const [automationEnabled, setAutomationEnabled] = useState(workspace.automationEnabled);
+  const [humanPauseHours, setHumanPauseHours] = useState(workspace.humanPauseHours);
+  const [aiKnowledge, setAiKnowledge] = useState(workspace.aiKnowledge);
+  const [businessHours, setBusinessHours] = useState(workspace.businessHours);
+  const [savedReplies, setSavedReplies] = useState(workspace.savedReplies);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -56,21 +86,20 @@ export function SettingsView({
   function addKeyword() {
     const trimmed = newKeyword.trim().toLowerCase();
     if (!trimmed) return;
-    if (keywords.includes(trimmed)) {
-      setNewKeyword("");
-      return;
-    }
-    setKeywords((prev) => [...prev, trimmed]);
+    setKeywords((prev) => [
+      ...prev.filter((k) => k.keyword !== trimmed),
+      { keyword: trimmed, action: newAction },
+    ]);
     setNewKeyword("");
   }
 
   function removeKeyword(kw: string) {
-    setKeywords((prev) => prev.filter((k) => k !== kw));
+    setKeywords((prev) => prev.filter((k) => k.keyword !== kw));
   }
 
-  async function handleTestConnection() {
+  async function handleTestConnection(): Promise<boolean> {
     const keyToTest = apiKey.trim();
-    if (!keyToTest) return;
+    if (!keyToTest) return false;
 
     setTesting(true);
     setTestResult(null);
@@ -89,22 +118,27 @@ export function SettingsView({
           success: false,
           error: data.error || `Connection failed (${res.status})`,
         });
-        return;
+        return false;
       }
 
       const accounts = data.accounts || [];
       setTestResult({
         success: true,
         accountCount: accounts.length,
+        warning: data.synced?.webhookError
+          ? `Messages will not arrive yet, the webhook could not be registered: ${data.synced.webhookError}`
+          : undefined,
       });
 
       // Key was saved and channels synced server-side
       setApiKey("");
+      return true;
     } catch {
       setTestResult({
         success: false,
         error: "Could not reach the Zernio API. Please check your network connection.",
       });
+      return false;
     } finally {
       setTesting(false);
     }
@@ -122,11 +156,17 @@ export function SettingsView({
       const update: Record<string, unknown> = {
         name: name.trim(),
         global_keywords: keywords,
+        automation_enabled: automationEnabled,
+        human_pause_hours: humanPauseHours,
+        ai_knowledge: aiKnowledge.trim() || null,
+        business_hours: businessHours,
+        saved_replies: savedReplies.filter((r) => r.text.trim()),
       };
 
-      // Only update keys if user entered new ones
-      if (apiKey.trim()) {
-        update.late_api_key_encrypted = apiKey.trim();
+      // A new Zernio key goes through the server: it must be valid, and the
+      // webhook has to be registered with it or no message ever arrives.
+      if (apiKey.trim() && !(await handleTestConnection())) {
+        throw new Error("The Zernio key was not saved. See the message under the key.");
       }
       if (aiKey.trim()) {
         update.ai_api_key = aiKey.trim();
@@ -145,9 +185,7 @@ export function SettingsView({
       }
 
       setSaved(true);
-      setApiKey("");
       setAiKey("");
-      setTestResult(null);
       setTimeout(() => setSaved(false), 3000);
     } catch (err) {
       console.error("Failed to save settings:", err);
@@ -188,6 +226,16 @@ export function SettingsView({
               />
             </div>
           </section>
+
+          <hr className="border-border" />
+
+          <AutomationSection
+            enabled={automationEnabled}
+            onEnabledChange={setAutomationEnabled}
+            pauseHours={humanPauseHours}
+            onPauseHoursChange={setHumanPauseHours}
+            schedulerLastRun={workspace.schedulerLastRun}
+          />
 
           <hr className="border-border" />
 
@@ -253,10 +301,10 @@ export function SettingsView({
               </button>
             </div>
 
-            {/* Test Connection button */}
+            {/* Connect button */}
             <div className="mt-3 flex items-center gap-3">
               <button
-                onClick={handleTestConnection}
+                onClick={() => handleTestConnection()}
                 disabled={!apiKey.trim() || testing}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted disabled:opacity-50 disabled:cursor-not-allowed"
               >
@@ -265,7 +313,7 @@ export function SettingsView({
                 ) : (
                   <Plug className="h-3.5 w-3.5" />
                 )}
-                {testing ? "Testing..." : "Test Connection"}
+                {testing ? "Connecting..." : "Connect"}
               </button>
 
               {testResult && testResult.success && (
@@ -277,9 +325,9 @@ export function SettingsView({
                 </span>
               )}
 
-              {testResult && !testResult.success && (
+              {testResult && (testResult.error || testResult.warning) && (
                 <span className="text-xs text-red-600">
-                  {testResult.error}
+                  {testResult.error ?? testResult.warning}
                 </span>
               )}
             </div>
@@ -350,14 +398,26 @@ export function SettingsView({
 
           <hr className="border-border" />
 
-          {/* Global Keywords */}
+          <KnowledgeSection value={aiKnowledge} onChange={setAiKnowledge} />
+
+          <hr className="border-border" />
+
+          <SavedRepliesSection value={savedReplies} onChange={setSavedReplies} />
+
+          <hr className="border-border" />
+
+          <BusinessHoursSection value={businessHours} onChange={setBusinessHours} />
+
+          <hr className="border-border" />
+
+          {/* Control words */}
           <section>
             <div className="flex items-center gap-2">
               <Hash className="h-4 w-4 text-muted-foreground" />
-              <h2 className="text-sm font-semibold">Global Keywords</h2>
+              <h2 className="text-sm font-semibold">Control Words</h2>
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
-              Keywords that trigger flows across all channels. Flow-specific triggers take priority over global keywords.
+              Words that work in every chat, before any flow. The whole message has to be the word. STOP and UNSUBSCRIBE always opt a contact out, unless you set your own opt-out words here.
             </p>
 
             {/* Keyword input */}
@@ -372,10 +432,23 @@ export function SettingsView({
                     addKeyword();
                   }
                 }}
-                placeholder="Add a keyword..."
+                placeholder="For example: human"
                 className="flex-1 rounded-lg border border-input bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
               />
+              <select
+                value={newAction}
+                onChange={(e) => setNewAction(e.target.value as GlobalKeywordAction)}
+                aria-label="What the word does"
+                className="rounded-lg border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
+              >
+                {KEYWORD_ACTIONS.map((a) => (
+                  <option key={a.value} value={a.value}>
+                    {a.label}
+                  </option>
+                ))}
+              </select>
               <button
+                aria-label="Add word"
                 onClick={addKeyword}
                 disabled={!newKeyword.trim()}
                 className="rounded-lg bg-secondary px-3 py-2 text-sm font-medium text-secondary-foreground hover:opacity-90 disabled:opacity-50"
@@ -387,13 +460,17 @@ export function SettingsView({
             {/* Keyword list */}
             {keywords.length > 0 ? (
               <div className="mt-3 flex flex-wrap gap-2">
-                {keywords.map((kw) => (
+                {keywords.map(({ keyword: kw, action }) => (
                   <span
                     key={kw}
                     className="inline-flex items-center gap-1 rounded-full border border-border bg-muted px-2.5 py-1 text-xs font-medium"
                   >
                     {kw}
+                    <span className="font-normal text-muted-foreground">
+                      {KEYWORD_ACTIONS.find((a) => a.value === action)?.label ?? "does nothing"}
+                    </span>
                     <button
+                      aria-label={`Remove ${kw}`}
                       onClick={() => removeKeyword(kw)}
                       className="ml-0.5 rounded-full p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
                     >
@@ -404,7 +481,7 @@ export function SettingsView({
               </div>
             ) : (
               <p className="mt-3 text-xs text-muted-foreground/70">
-                No global keywords configured
+                No extra words set
               </p>
             )}
           </section>

@@ -1,17 +1,38 @@
 "use client";
 
-import { useState, useEffect, useRef, useCallback } from "react";
-import { useRouter } from "next/navigation";
-import { Send, Paperclip, Bot, User, MessageSquare, CheckCircle, Clock, RotateCcw, Loader2 } from "lucide-react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import {
+  Send,
+  Paperclip,
+  Bot,
+  BotOff,
+  User,
+  CheckCircle,
+  Clock,
+  RotateCcw,
+  Loader2,
+  Hand,
+  Play,
+  Sparkles,
+  BookText,
+  AlertCircle,
+} from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { cn } from "@/lib/utils";
+import { isAutomationPaused } from "@/lib/automation-state";
+import { firstNameOf } from "@/lib/flow-engine/variables";
+import { platformLabel } from "@/lib/platforms";
 import { PlatformIcon } from "@/components/platform-icon";
-import type { Database, ConversationStatus } from "@/lib/types/database";
+import type {
+  Conversation,
+  ConversationRow,
+  Message,
+  SavedReply,
+} from "@/components/inbox/shared";
 
-type Message = Database["public"]["Tables"]["messages"]["Row"];
-type Conversation = Database["public"]["Tables"]["conversations"]["Row"] & {
-  contacts: Database["public"]["Tables"]["contacts"]["Row"] | null;
-};
+const DAY_MS = 24 * 3_600_000;
+/** Meta only accepts ordinary messages within 24h of the contact's last one. */
+const WINDOWED_PLATFORMS = ["instagram", "facebook", "whatsapp"];
 
 function formatMessageTime(dateStr: string): string {
   const date = new Date(dateStr);
@@ -43,9 +64,67 @@ function shouldShowDateSeparator(
   return currentDate !== previousDate;
 }
 
+interface Attachment {
+  type?: string;
+  url?: string;
+}
+
+function AttachmentView({ attachment }: { attachment: Attachment }) {
+  const { type = "file", url } = attachment;
+  const [broken, setBroken] = useState(false);
+  // Only web links: a contact controls what is in here.
+  const href = url && /^https?:\/\//i.test(url) ? url : null;
+
+  if (href && !broken && /image|photo|sticker|gif/i.test(type)) {
+    return (
+      <a href={href} target="_blank" rel="noopener noreferrer">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img
+          src={href}
+          alt="Image attachment"
+          referrerPolicy="no-referrer"
+          onError={() => setBroken(true)}
+          className="max-h-64 rounded-lg object-contain"
+        />
+      </a>
+    );
+  }
+  if (href && !broken && /video|reel/i.test(type)) {
+    return (
+      <video
+        src={href}
+        controls
+        preload="metadata"
+        onError={() => setBroken(true)}
+        className="max-h-64 rounded-lg"
+      />
+    );
+  }
+  if (href && !broken && /audio|voice/i.test(type)) {
+    return <audio src={href} controls onError={() => setBroken(true)} className="max-w-full" />;
+  }
+  const label = type.replace(/_/g, " ");
+  return (
+    <span className="flex items-center gap-1 text-xs opacity-80">
+      <Paperclip className="h-3 w-3" />
+      {href ? (
+        <a href={href} target="_blank" rel="noopener noreferrer" className="capitalize underline">
+          {label}
+        </a>
+      ) : (
+        <span className="capitalize">{label}</span>
+      )}
+    </span>
+  );
+}
+
 function MessageBubble({ message }: { message: Message }) {
   const isInbound = message.direction === "inbound";
-  const isBot = message.sent_by_flow_id !== null;
+  const isBot = message.sent_by_flow_id !== null || message.sent_by_node_id !== null;
+  const isTeammate = !isBot && message.sent_by_user_id !== null;
+  const attachments = Array.isArray(message.attachments)
+    ? (message.attachments as unknown as Attachment[]).filter(Boolean)
+    : [];
 
   return (
     <div
@@ -66,15 +145,22 @@ function MessageBubble({ message }: { message: Message }) {
             "rounded-2xl px-4 py-2 text-sm",
             isInbound
               ? "rounded-tl-md bg-muted text-foreground"
-              : "rounded-tr-md bg-primary text-primary-foreground"
+              : "rounded-tr-md bg-primary text-primary-foreground",
+            message.status === "pending" && "opacity-70"
           )}
         >
-          {message.text && <p className="whitespace-pre-wrap">{message.text}</p>}
-          {message.attachments && (
-            <div className="mt-1">
-              <Paperclip className="inline h-3 w-3" />
-              <span className="ml-1 text-xs opacity-70">Attachment</span>
+          {message.text && (
+            <p className="whitespace-pre-wrap break-words">{message.text}</p>
+          )}
+          {attachments.length > 0 && (
+            <div className={cn("space-y-1", message.text && "mt-1")}>
+              {attachments.map((attachment, i) => (
+                <AttachmentView key={i} attachment={attachment} />
+              ))}
             </div>
+          )}
+          {!message.text && attachments.length === 0 && (
+            <p className="text-xs italic opacity-70">Message type not supported here</p>
           )}
         </div>
         <div
@@ -83,196 +169,276 @@ function MessageBubble({ message }: { message: Message }) {
             isInbound ? "justify-start" : "justify-end"
           )}
         >
-          {isBot && (
-            <Bot className="h-3 w-3" />
-          )}
-          <span>{formatMessageTime(message.created_at)}</span>
-          {!isInbound && message.status !== "sent" && (
-            <span className="capitalize">
-              {message.status === "delivered"
-                ? "Delivered"
-                : message.status === "failed"
-                ? "Failed"
-                : ""}
+          {!isInbound && (isBot || isTeammate) && (
+            <span className="rounded-full bg-muted px-1.5 py-px font-medium">
+              {isBot ? "Bot" : "Teammate"}
             </span>
           )}
+          <span>
+            {message.status === "pending" ? "Sending..." : formatMessageTime(message.created_at)}
+          </span>
         </div>
       </div>
 
-      {!isInbound && !isBot && (
+      {!isInbound && (
         <div className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-full bg-primary/10">
-          <User className="h-3.5 w-3.5 text-primary" />
-        </div>
-      )}
-      {!isInbound && isBot && (
-        <div className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-full bg-primary/10">
-          <Bot className="h-3.5 w-3.5 text-primary" />
+          {isBot ? (
+            <Bot className="h-3.5 w-3.5 text-primary" />
+          ) : (
+            <User className="h-3.5 w-3.5 text-primary" />
+          )}
         </div>
       )}
     </div>
   );
 }
 
+/**
+ * The loaded history plus messages sent from here that it does not contain
+ * yet. Each history entry accounts for at most one sent message, so sending
+ * the same text twice still shows two.
+ */
+function combineMessages(history: Message[], sent: Message[]): Message[] {
+  const used = new Set<string>();
+  const missing = sent.filter((s) => {
+    const match =
+      history.find((h) => h.id === s.id && !used.has(h.id)) ??
+      history.find(
+        (h) =>
+          !used.has(h.id) &&
+          h.direction === "outbound" &&
+          h.text?.trim() === s.text?.trim() &&
+          Math.abs(Date.parse(h.created_at) - Date.parse(s.created_at)) < 60_000
+      );
+    if (match) used.add(match.id);
+    return !match;
+  });
+  if (missing.length === 0) return history;
+  return [...history, ...missing].sort(
+    (a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)
+  );
+}
+
+function windowNotice(conversation: Conversation, now: number): string | null {
+  if (!conversation.late_conversation_id) {
+    return "This contact has only commented so far. You can write to them once they send a direct message.";
+  }
+  if (!now || !WINDOWED_PLATFORMS.includes(conversation.platform)) return null;
+  const last = conversation.last_inbound_at;
+  if (!last || now - Date.parse(last) < DAY_MS) return null;
+  return `The 24-hour reply window is closed: this contact last wrote ${new Date(
+    last
+  ).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}. ${platformLabel(
+    conversation.platform
+  )} may refuse messages until they write again.`;
+}
+
 export function MessageThread({
   conversation,
-  messages: initialMessages,
+  savedReplies,
+  drafts,
+  now,
+  onChange,
 }: {
-  conversation: Conversation | null;
-  messages: Message[];
+  conversation: Conversation;
+  savedReplies: SavedReply[];
+  /** Unsent text by conversation id. */
+  drafts: Map<string, string>;
+  now: number;
+  onChange: (change: Partial<ConversationRow>) => void;
 }) {
-  const router = useRouter();
-  const [messages, setMessages] = useState<Message[]>(initialMessages);
-  const [input, setInput] = useState("");
+  const conversationId = conversation.id;
+  const [history, setHistory] = useState<Message[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [sent, setSent] = useState<Message[]>([]);
+  const [input, setInputState] = useState(() => drafts.get(conversationId) ?? "");
   const [sending, setSending] = useState(false);
+  const [suggesting, setSuggesting] = useState(false);
+  const [showReplies, setShowReplies] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [automationUpdating, setAutomationUpdating] = useState(false);
   const [statusUpdating, setStatusUpdating] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const requestRef = useRef(0);
 
-  const updateConversationStatus = useCallback(async (status: ConversationStatus) => {
-    if (!conversation || statusUpdating) return;
-    setStatusUpdating(status);
-    try {
-      const { error } = await createClient()
-        .from("conversations")
-        .update({ status })
-        .eq("id", conversation.id);
-      if (error) throw error;
-      router.refresh();
-    } catch {
-      alert(`Failed to update conversation status`);
-    } finally {
-      setStatusUpdating(null);
-    }
-  }, [conversation, statusUpdating, router]);
+  const messages = useMemo(() => combineMessages(history ?? [], sent), [history, sent]);
+  const paused = isAutomationPaused(conversation, now);
+  const notice = windowNotice(conversation, now);
+  const canSend = !!conversation.late_conversation_id;
 
-  const autoResize = useCallback(() => {
+  const setInput = useCallback(
+    (text: string) => {
+      if (text) drafts.set(conversationId, text);
+      else drafts.delete(conversationId);
+      setInputState(text);
+    },
+    [drafts, conversationId]
+  );
+
+  useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 150)}px`;
-  }, []);
+  }, [input]);
 
+  const loadMessages = useCallback(async () => {
+    const request = ++requestRef.current;
+    try {
+      const res = await fetch(`/api/v1/messages?conversationId=${conversationId}`);
+      const data = await res.json().catch(() => null);
+      if (request !== requestRef.current) return; // A newer load is under way
+      if (!res.ok || !Array.isArray(data)) {
+        setLoadError(data?.error ?? `Failed to load messages (${res.status})`);
+        return;
+      }
+      setHistory(data);
+      setLoadError(null);
+    } catch {
+      if (request === requestRef.current) {
+        setLoadError("Failed to load messages. Check your connection.");
+      }
+    }
+  }, [conversationId]);
+
+  // On opening, and whenever a message came in or went out.
   useEffect(() => {
-    setMessages(initialMessages);
-  }, [initialMessages]);
+    void (async () => {
+      await loadMessages();
+    })();
+  }, [loadMessages, conversation.last_message_at]);
 
-  // Auto-scroll to bottom when messages change
+  // Scroll only when there is something new, not on every refresh
+  const lastMessageId = messages.at(-1)?.id;
+  const scrolledRef = useRef(false);
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+    if (!lastMessageId) return;
+    messagesEndRef.current?.scrollIntoView({
+      behavior: scrolledRef.current ? "smooth" : "auto",
+    });
+    scrolledRef.current = true;
+  }, [lastMessageId]);
 
-  // Listen for conversation updates (last_message_at changes when a new message arrives)
-  // and re-fetch messages from Zernio API.
-  useEffect(() => {
-    if (!conversation) return;
+  async function updateConversationStatus(status: ConversationRow["status"]) {
+    if (statusUpdating) return;
+    setStatusUpdating(status);
+    setActionError(null);
+    const { error } = await createClient()
+      .from("conversations")
+      .update({ status })
+      .eq("id", conversationId);
+    if (error) setActionError("Failed to update the conversation status");
+    else onChange({ status });
+    setStatusUpdating(null);
+  }
 
-    const supabase = createClient();
-    const channel = supabase
-      .channel(`conversation-${conversation.id}`)
-      .on(
-        "postgres_changes",
-        {
-          event: "UPDATE",
-          schema: "public",
-          table: "conversations",
-          filter: `id=eq.${conversation.id}`,
-        },
-        async () => {
-          try {
-            const res = await fetch(
-              `/api/v1/messages?conversationId=${conversation.id}`
-            );
-            if (res.ok) {
-              const freshMessages = await res.json();
-              setMessages((prev) => {
-                const optimistic = prev.filter((m) => m.id.startsWith("optimistic-"));
-                return [...freshMessages, ...optimistic];
-              });
-            }
-          } catch (err) {
-            console.error("Failed to refresh messages:", err);
-          }
-        }
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [conversation?.id]);
+  async function updateAutomation(body: {
+    automation?: "pause" | "resume";
+    hours?: number;
+    needsHuman?: false;
+  }) {
+    setAutomationUpdating(true);
+    setActionError(null);
+    try {
+      const res = await fetch(`/api/v1/conversations/${conversationId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Update failed (${res.status})`);
+      onChange(data as ConversationRow);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Update failed");
+    } finally {
+      setAutomationUpdating(false);
+    }
+  }
 
   async function handleSend() {
-    if (!input.trim() || !conversation || sending) return;
-
     const text = input.trim();
+    if (!text || sending || !canSend) return;
+
     setInput("");
     setSending(true);
+    setActionError(null);
 
-    // Optimistic update: add a temporary message immediately
-    const optimisticId = `optimistic-${Date.now()}`;
-    const optimisticMessage: Message = {
-      id: optimisticId,
-      conversation_id: conversation.id,
-      direction: "outbound",
-      text,
-      attachments: null,
-      quick_reply_payload: null,
-      postback_payload: null,
-      callback_data: null,
-      platform_message_id: null,
-      sent_by_flow_id: null,
-      sent_by_node_id: null,
-      sent_by_user_id: null,
-      status: "pending",
-      created_at: new Date().toISOString(),
-    };
-    setMessages((prev) => [...prev, optimisticMessage]);
+    const pendingId = `pending-${crypto.randomUUID()}`;
+    setSent((prev) => [
+      ...prev,
+      {
+        id: pendingId,
+        conversation_id: conversationId,
+        direction: "outbound",
+        text,
+        attachments: null,
+        quick_reply_payload: null,
+        postback_payload: null,
+        callback_data: null,
+        platform_message_id: null,
+        sent_by_flow_id: null,
+        sent_by_node_id: null,
+        sent_by_user_id: null,
+        status: "pending",
+        created_at: new Date().toISOString(),
+      },
+    ]);
 
     try {
       const res = await fetch("/api/v1/messages", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ conversationId: conversation.id, text }),
+        body: JSON.stringify({ conversationId, text }),
       });
-
-      if (!res.ok) {
-        const errorData = await res.json().catch(() => ({}));
-        throw new Error(errorData.error || `Send failed (${res.status})`);
-      }
-
-      const confirmedMessage: Message = await res.json();
-
-      // Replace optimistic message with confirmed one
-      setMessages((prev) =>
-        prev.map((m) => (m.id === optimisticId ? confirmedMessage : m))
-      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Send failed (${res.status})`);
+      setSent((prev) => prev.map((m) => (m.id === pendingId ? (data as Message) : m)));
     } catch (err) {
-      console.error("Failed to send message:", err);
-      // Mark optimistic message as failed
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === optimisticId ? { ...m, status: "failed" as const } : m
-        )
-      );
+      setSent((prev) => prev.filter((m) => m.id !== pendingId));
+      // Give the text back, in front of anything typed in the meantime. The
+      // draft also survives if another conversation was opened by now.
+      const typed = drafts.get(conversationId);
+      setInput(typed ? `${text}\n${typed}` : text);
+      setActionError(err instanceof Error ? err.message : "Failed to send the message");
     } finally {
       setSending(false);
     }
   }
 
-  if (!conversation) {
-    return (
-      <div className="flex h-full flex-col items-center justify-center bg-background text-center">
-        <MessageSquare className="h-12 w-12 text-muted-foreground/30" />
-        <h3 className="mt-4 text-sm font-medium text-muted-foreground">
-          Select a conversation
-        </h3>
-        <p className="mt-1 text-xs text-muted-foreground/70">
-          Choose a conversation from the list to view messages
-        </p>
-      </div>
-    );
+  function insertReply(reply: SavedReply) {
+    const firstName = firstNameOf(conversation.contacts?.display_name);
+    const text = firstName
+      ? reply.text.replace(/\{\{\s*first_name\s*\}\}/g, () => firstName)
+      : // Without a usable name, "Hi {{first_name}}," becomes "Hi,"
+        reply.text.replace(/ ?\{\{\s*first_name\s*\}\}/g, "");
+    const typed = input.trimEnd();
+    setInput(typed ? `${typed}\n${text}` : text);
+    setShowReplies(false);
+    textareaRef.current?.focus();
   }
+
+  async function suggestReply() {
+    setSuggesting(true);
+    setActionError(null);
+    try {
+      const res = await fetch(`/api/v1/conversations/${conversationId}/suggest`, {
+        method: "POST",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.text) throw new Error(data.error || "No suggestion available");
+      const typed = drafts.get(conversationId)?.trimEnd();
+      setInput(typed ? `${typed}\n${data.text}` : data.text);
+      textareaRef.current?.focus();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "No suggestion available");
+    } finally {
+      setSuggesting(false);
+    }
+  }
+
+  const automationButton =
+    "inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50";
 
   return (
     <div className="flex h-full flex-col bg-background">
@@ -319,11 +485,6 @@ export function MessageThread({
           >
             {conversation.status}
           </span>
-          {conversation.is_automation_paused && (
-            <span className="rounded-full bg-orange-100 px-2 py-0.5 text-[10px] font-medium text-orange-700">
-              Bot paused
-            </span>
-          )}
           <div className="flex items-center gap-1">
             {conversation.status !== "closed" && (
               <button
@@ -362,9 +523,92 @@ export function MessageThread({
         </div>
       </div>
 
+      {/* Bot state */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2 text-xs text-muted-foreground">
+        {paused ? (
+          <>
+            <BotOff className="h-3.5 w-3.5 text-orange-600" />
+            <span>
+              Bot paused{" "}
+              {conversation.automation_paused_until
+                ? `until ${new Date(conversation.automation_paused_until).toLocaleString([], {
+                    dateStyle: "medium",
+                    timeStyle: "short",
+                  })}`
+                : "until you resume it"}
+            </span>
+            <button
+              onClick={() => updateAutomation({ automation: "resume" })}
+              disabled={automationUpdating}
+              className={cn(automationButton, "ml-auto")}
+            >
+              <Play className="h-3 w-3" />
+              Resume bot
+            </button>
+          </>
+        ) : (
+          <>
+            <Bot className="h-3.5 w-3.5" />
+            <span>Bot can reply here</span>
+            <span className="ml-auto">Pause bot:</span>
+            <button
+              onClick={() => updateAutomation({ automation: "pause", hours: 24 })}
+              disabled={automationUpdating}
+              className={automationButton}
+            >
+              24 h
+            </button>
+            <button
+              onClick={() => updateAutomation({ automation: "pause" })}
+              disabled={automationUpdating}
+              className={automationButton}
+            >
+              Until I resume
+            </button>
+          </>
+        )}
+      </div>
+
+      {/* Handoff */}
+      {conversation.needs_human && (
+        <div className="flex items-start gap-2 border-b border-orange-200 bg-orange-50 px-4 py-2 text-xs text-orange-800 dark:border-orange-900/50 dark:bg-orange-900/20 dark:text-orange-300">
+          <Hand className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <div className="min-w-0 flex-1">
+            <p className="font-medium">This contact needs a person</p>
+            {conversation.handoff_note && (
+              <p className="mt-0.5 whitespace-pre-wrap break-words">{conversation.handoff_note}</p>
+            )}
+          </div>
+          <button
+            onClick={() => updateAutomation({ needsHuman: false })}
+            disabled={automationUpdating}
+            className="shrink-0 rounded-md px-2 py-1 font-medium hover:bg-orange-100 disabled:opacity-50 dark:hover:bg-orange-900/40"
+          >
+            Mark as handled
+          </button>
+        </div>
+      )}
+
       {/* Messages */}
-      <div ref={scrollContainerRef} className="flex-1 overflow-y-auto p-4">
+      <div className="flex-1 overflow-y-auto p-4">
         <div className="mx-auto max-w-2xl space-y-4">
+          {loadError && (
+            <div className="flex items-center justify-center gap-2 text-xs text-destructive">
+              <AlertCircle className="h-3.5 w-3.5" />
+              {loadError}
+              <button onClick={() => void loadMessages()} className="font-medium underline">
+                Retry
+              </button>
+            </div>
+          )}
+          {history === null && !loadError && (
+            <div className="flex justify-center py-12">
+              <div className="h-6 w-6 animate-spin rounded-full border-2 border-muted-foreground border-t-transparent" />
+            </div>
+          )}
+          {history !== null && messages.length === 0 && (
+            <p className="py-12 text-center text-sm text-muted-foreground">No messages yet</p>
+          )}
           {messages.map((message, i) => (
             <div key={message.id}>
               {shouldShowDateSeparator(message, messages[i - 1]) && (
@@ -385,40 +629,99 @@ export function MessageThread({
 
       {/* Composer */}
       <div className="border-t border-border p-4">
-        <div className="mx-auto flex max-w-2xl items-end gap-2">
-          <div className="flex-1">
+        <div className="mx-auto max-w-2xl space-y-2">
+          {notice && (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-900/20 dark:text-amber-300">
+              <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              {notice}
+            </div>
+          )}
+          {actionError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/50 dark:bg-red-900/20 dark:text-red-400"
+            >
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              {actionError}
+            </div>
+          )}
+
+          <div className="relative flex items-center gap-1">
+            <button
+              onClick={() => setShowReplies((open) => !open)}
+              aria-expanded={showReplies}
+              className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
+            >
+              <BookText className="h-3.5 w-3.5" />
+              Saved replies
+            </button>
+            <button
+              onClick={suggestReply}
+              disabled={suggesting || !canSend}
+              title="Drafts a reply for you to edit. Nothing is sent."
+              className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50"
+            >
+              {suggesting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" />
+              )}
+              {suggesting ? "Writing..." : "Suggest reply"}
+            </button>
+            {showReplies && (
+              <div className="absolute bottom-full left-0 z-10 mb-1 max-h-64 w-80 overflow-y-auto rounded-lg border border-border bg-card py-1 shadow-lg">
+                {savedReplies.length === 0 ? (
+                  <p className="px-3 py-2 text-xs text-muted-foreground">
+                    No saved replies yet. Add them in Settings.
+                  </p>
+                ) : (
+                  savedReplies.map((reply, i) => (
+                    <button
+                      key={i}
+                      onClick={() => insertReply(reply)}
+                      className="block w-full px-3 py-2 text-left hover:bg-accent"
+                    >
+                      <span className="block truncate text-xs font-medium">{reply.title}</span>
+                      <span className="block truncate text-xs text-muted-foreground">
+                        {reply.text}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-end gap-2">
             <textarea
               ref={textareaRef}
               value={input}
-              onChange={(e) => {
-                setInput(e.target.value);
-                autoResize();
-              }}
+              onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   handleSend();
                 }
               }}
               placeholder="Type a message..."
               rows={1}
-              className="w-full resize-none rounded-lg border border-input bg-background px-4 py-2.5 text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+              className="w-full flex-1 resize-none rounded-lg border border-input bg-background px-4 py-2.5 text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
               style={{ maxHeight: 150 }}
             />
+            <button
+              onClick={handleSend}
+              disabled={!input.trim() || sending || !canSend}
+              aria-label="Send message"
+              className={cn(
+                "flex h-10 w-10 items-center justify-center rounded-lg transition-colors",
+                input.trim() && !sending && canSend
+                  ? "bg-primary text-primary-foreground hover:opacity-90"
+                  : "bg-muted text-muted-foreground"
+              )}
+            >
+              {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+            </button>
           </div>
-          <button
-            onClick={handleSend}
-            disabled={!input.trim() || sending}
-            aria-label="Send message"
-            className={cn(
-              "flex h-10 w-10 items-center justify-center rounded-lg transition-colors",
-              input.trim() && !sending
-                ? "bg-primary text-primary-foreground hover:opacity-90"
-                : "bg-muted text-muted-foreground"
-            )}
-          >
-            <Send className="h-4 w-4" />
-          </button>
         </div>
       </div>
     </div>

@@ -44,40 +44,96 @@ const statusConfig = {
   },
 };
 
+const DAY_MINUTES = 24 * 60;
+
+/** Steps carry a key while being edited, so each card keeps its own input. */
+type EditorStep = SequenceStep & { key: string };
+
+const withoutKeys = (steps: EditorStep[]): SequenceStep[] =>
+  steps.map(({ key: _key, ...step }) => step);
+
+/** Minutes from enrollment to the last message. */
+function minutesUntilLastMessage(steps: SequenceStep[]): number {
+  let elapsed = 0;
+  let last = 0;
+  for (const step of steps) {
+    if (step.type === "delay") elapsed += step.delayMinutes || 0;
+    else last = elapsed;
+  }
+  return last;
+}
+
 export function SequenceEditor({ sequence }: SequenceEditorProps) {
   const router = useRouter();
   const [name, setName] = useState(sequence.name);
   const [description, setDescription] = useState(sequence.description || "");
-  const [steps, setSteps] = useState<SequenceStep[]>(sequence.steps);
+  const [steps, setSteps] = useState<EditorStep[]>(() =>
+    sequence.steps.map((step, i) => ({ ...step, key: `saved-${i}` }))
+  );
   const [status, setStatus] = useState(sequence.status);
   const [saving, setSaving] = useState(false);
+  const [togglingStatus, setTogglingStatus] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
-  const hasMessageStep = steps.some((s) => s.type === "message");
+  const hasMessageStep = steps.some((s) => s.type === "message" && s.content?.trim());
+  const hasEmptyMessage = steps.some((s) => s.type === "message" && !s.content?.trim());
+  const beyondWindow = minutesUntilLastMessage(steps) >= DAY_MINUTES;
+
+  const save = useCallback(
+    async (nextStatus: typeof status, message: string) => {
+      setError(null);
+      setSuccess(null);
+      if (nextStatus === "active" && !hasMessageStep) {
+        setError("Add at least one message step first");
+        return;
+      }
+      if (nextStatus === "active" && hasEmptyMessage) {
+        setError("Write a text for every message step, or remove the empty ones");
+        return;
+      }
+      const result = await updateSequence(sequence.id, {
+        name: name.trim(),
+        description: description.trim() || null,
+        steps: withoutKeys(steps),
+        status: nextStatus,
+      }).catch(() => ({ error: "Could not save. Check your connection." }));
+
+      if (result.error) {
+        setError(result.error);
+        return;
+      }
+      setStatus(nextStatus);
+      setSuccess(message);
+      setTimeout(() => setSuccess(null), 3000);
+    },
+    [sequence.id, name, description, steps, hasMessageStep, hasEmptyMessage]
+  );
 
   const handleSave = useCallback(async () => {
     setSaving(true);
-    setError(null);
-    setSuccess(null);
-
-    const result = await updateSequence(sequence.id, {
-      name: name.trim(),
-      description: description.trim() || null,
-      steps,
-      status,
-    });
-
-    if (result.error) {
-      setError(result.error);
-    } else {
-      setSuccess("Saved");
-      setTimeout(() => setSuccess(null), 2000);
-    }
+    await save(status, "Saved");
     setSaving(false);
-  }, [sequence.id, name, description, steps, status]);
+  }, [save, status]);
+
+  // Pausing must work at once and always, so it leaves unsaved edits alone.
+  const toggleStatus = useCallback(async () => {
+    setTogglingStatus(true);
+    if (status === "active") {
+      setError(null);
+      setSuccess(null);
+      const result = await updateSequence(sequence.id, { status: "paused" }).catch(() => ({
+        error: "Could not pause the sequence. Check your connection.",
+      }));
+      if (result.error) setError(result.error);
+      else setStatus("paused");
+    } else {
+      await save("active", "Active");
+    }
+    setTogglingStatus(false);
+  }, [status, save, sequence.id]);
 
   const handleDelete = useCallback(async () => {
     setDeleting(true);
@@ -92,10 +148,11 @@ export function SequenceEditor({ sequence }: SequenceEditorProps) {
 
   const addStep = useCallback(
     (index: number, type: "message" | "delay") => {
-      const newStep: SequenceStep =
+      const key = crypto.randomUUID();
+      const newStep: EditorStep =
         type === "message"
-          ? { type: "message", content: "" }
-          : { type: "delay", delayMinutes: 60 };
+          ? { key, type: "message", content: "" }
+          : { key, type: "delay", delayMinutes: 60 };
 
       const updated = [...steps];
       updated.splice(index, 0, newStep);
@@ -119,18 +176,6 @@ export function SequenceEditor({ sequence }: SequenceEditorProps) {
     },
     [steps]
   );
-
-  const toggleStatus = useCallback(() => {
-    if (status === "active") {
-      setStatus("paused");
-    } else {
-      if (!hasMessageStep) {
-        setError("Add at least one message step before activating");
-        return;
-      }
-      setStatus("active");
-    }
-  }, [status, hasMessageStep]);
 
   const statusInfo = statusConfig[status];
 
@@ -167,8 +212,9 @@ export function SequenceEditor({ sequence }: SequenceEditorProps) {
           <div className="flex items-center gap-2">
             <button
               onClick={toggleStatus}
+              disabled={togglingStatus || saving || !name.trim()}
               className={cn(
-                "rounded-lg px-4 py-2 text-sm font-medium transition-colors",
+                "rounded-lg px-4 py-2 text-sm font-medium transition-colors disabled:opacity-50",
                 status === "active"
                   ? "border border-amber-300 text-amber-700 hover:bg-amber-50 dark:border-amber-700 dark:text-amber-400 dark:hover:bg-amber-900/20"
                   : "border border-emerald-300 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-700 dark:text-emerald-400 dark:hover:bg-emerald-900/20"
@@ -178,7 +224,7 @@ export function SequenceEditor({ sequence }: SequenceEditorProps) {
             </button>
             <button
               onClick={handleSave}
-              disabled={saving || !name.trim()}
+              disabled={saving || togglingStatus || !name.trim()}
               className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
             >
               {saving && <Loader2 className="h-4 w-4 animate-spin" />}
@@ -239,9 +285,31 @@ export function SequenceEditor({ sequence }: SequenceEditorProps) {
             </div>
           )}
 
+          {status === "paused" && (
+            <p className="text-sm text-muted-foreground">
+              Paused: nothing is sent. Contacts keep their place and go on when
+              you activate the sequence again.
+            </p>
+          )}
+          {beyondWindow && (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:border-amber-900/50 dark:bg-amber-900/20 dark:text-amber-300">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <p>
+                The waits add up to 24 hours or more. On Instagram, Facebook and
+                WhatsApp the later messages only reach contacts who write to you
+                again in the meantime; for everyone else the sequence stops there.
+              </p>
+            </div>
+          )}
+
           {/* Steps */}
           <div>
-            <label className="mb-3 block text-sm font-medium">Steps</label>
+            <label className="block text-sm font-medium">Steps</label>
+            <p className="mb-3 mt-1 text-xs text-muted-foreground">
+              On Instagram, Facebook and WhatsApp a message only goes out within 24
+              hours of the contact&apos;s last message. Use {"{{first_name}}"} for the
+              contact&apos;s first name.
+            </p>
 
             {/* Add button at the top */}
             <AddStepButton onAdd={(type) => addStep(0, type)} />
@@ -255,7 +323,7 @@ export function SequenceEditor({ sequence }: SequenceEditorProps) {
             )}
 
             {steps.map((step, index) => (
-              <div key={index}>
+              <div key={step.key}>
                 <StepCard
                   step={step}
                   index={index}

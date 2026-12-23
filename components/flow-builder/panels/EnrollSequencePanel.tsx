@@ -1,81 +1,71 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { createClient } from "@/lib/supabase/client";
-import { Loader2 } from "lucide-react";
+import { Field, InfoBox, inputClass } from "./fields";
+import { useBuilderRows } from "./use-builder-rows";
 
-interface EnrollSequencePanelProps {
+interface PanelProps {
   data: Record<string, unknown>;
   onChange: (data: Record<string, unknown>) => void;
 }
 
-interface SequenceOption {
-  id: string;
-  name: string;
-  status: string;
+/** Picks a row by name; keeps a saved id visible even if the row is gone. */
+export function RowSelect({
+  table,
+  value,
+  exclude,
+  noun,
+  onChange,
+}: {
+  table: "flows" | "sequences";
+  value: string;
+  exclude?: string;
+  noun: string;
+  onChange: (id: string, name: string) => void;
+}) {
+  const { rows, loading, error } = useBuilderRows(table);
+  const options = rows.filter((r) => r.id !== exclude);
+  return (
+    <>
+      <select
+        value={value}
+        disabled={loading}
+        onChange={(e) =>
+          onChange(e.target.value, options.find((r) => r.id === e.target.value)?.name ?? "")
+        }
+        className={inputClass}
+      >
+        <option value="">{loading ? "Loading..." : `Select a ${noun}...`}</option>
+        {options.map((r) => (
+          <option key={r.id} value={r.id}>
+            {r.name} ({r.status})
+          </option>
+        ))}
+        {value && !loading && !options.some((r) => r.id === value) && (
+          <option value={value}>Not found in this workspace</option>
+        )}
+      </select>
+      {error && <p className="mt-1 text-xs text-red-500">Could not load the list. Try again.</p>}
+      {!loading && !error && options.length === 0 && (
+        <p className="mt-1 text-xs text-muted-foreground">There is no other {noun} yet.</p>
+      )}
+    </>
+  );
 }
 
-export function EnrollSequencePanel({ data, onChange }: EnrollSequencePanelProps) {
-  const [sequences, setSequences] = useState<SequenceOption[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    async function load() {
-      const supabase = createClient();
-      const { data: rows } = await supabase
-        .from("sequences")
-        .select("id, name, status")
-        .order("name", { ascending: true });
-
-      setSequences(rows ?? []);
-      setLoading(false);
-    }
-    load();
-  }, []);
-
+export function EnrollSequencePanel({ data, onChange }: PanelProps) {
   return (
     <div className="space-y-4">
-      <div className="rounded-lg border border-border bg-muted p-4">
-        <p className="text-sm font-medium text-foreground">
-          Enroll in Sequence
-        </p>
-        <p className="mt-1 text-xs text-muted-foreground">
-          The contact will be enrolled in the selected drip sequence when they
-          reach this step.
-        </p>
-      </div>
-
-      <div>
-        <label className="mb-2 block text-xs font-semibold text-muted-foreground">
-          Sequence
-        </label>
-        {loading ? (
-          <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            Loading sequences...
-          </div>
-        ) : sequences.length === 0 ? (
-          <p className="text-xs text-muted-foreground">
-            No sequences found. Create one in the Sequences section first.
-          </p>
-        ) : (
-          <select
-            value={(data.sequenceId as string) || ""}
-            onChange={(e) => onChange({ ...data, sequenceId: e.target.value })}
-            className="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring"
-          >
-            <option value="">Select a sequence...</option>
-            {sequences.map((seq) => (
-              <option key={seq.id} value={seq.id}>
-                {seq.name} ({seq.status})
-              </option>
-            ))}
-          </select>
-        )}
-        <p className="mt-1.5 text-xs text-muted-foreground">
-          Only active sequences will actually enroll contacts at runtime.
-        </p>
-      </div>
+      <InfoBox title="Enroll in Sequence">
+        The contact starts receiving the selected sequence when they reach this step.
+      </InfoBox>
+      <Field label="Sequence" hint="Only active sequences enroll contacts.">
+        <RowSelect
+          table="sequences"
+          noun="sequence"
+          value={(data.sequenceId as string) || ""}
+          onChange={(sequenceId, sequenceName) => onChange({ ...data, sequenceId, sequenceName })}
+        />
+      </Field>
     </div>
   );
 }

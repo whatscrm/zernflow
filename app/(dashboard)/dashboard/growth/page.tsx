@@ -1,6 +1,8 @@
 import { getWorkspace } from "@/lib/workspace";
 import { GrowthView } from "./growth-view";
 
+const LOG_PAGE_SIZE = 25;
+
 export default async function GrowthPage() {
   const { workspace, supabase } = await getWorkspace();
 
@@ -58,7 +60,8 @@ export default async function GrowthPage() {
       .select("*")
       .eq("workspace_id", workspace.id)
       .order("created_at", { ascending: false })
-      .limit(20),
+      .order("id")
+      .limit(LOG_PAGE_SIZE),
   ]);
 
   return (
@@ -73,6 +76,7 @@ export default async function GrowthPage() {
         dmsSent: dmsSent ?? 0,
       }}
       recentLogs={recentLogs ?? []}
+      logPageSize={LOG_PAGE_SIZE}
     />
   );
 }

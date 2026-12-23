@@ -1,5 +1,6 @@
 "use client";
 
+import { fetchAll } from "@/lib/fetch-all";
 import { useState, useEffect } from "react";
 import {
   BarChart3,
@@ -229,7 +230,8 @@ export function AnalyticsView({
 
     const range =
       timeRange === "custom" && customStart && customEnd
-        ? { start: new Date(customStart).toISOString(), end: new Date(customEnd).toISOString() }
+        ? // Whole days, in UTC like the daily charts below, including the last one
+          { start: `${customStart}T00:00:00.000Z`, end: `${customEnd}T23:59:59.999Z` }
         : getDateRange(timeRange);
 
     try {
@@ -256,6 +258,7 @@ export function AnalyticsView({
           .eq("event_type", "message_failed")
           .gte("created_at", range.start)
           .lte("created_at", range.end),
+        fetchAll(() =>
         supabase
           .from("analytics_events")
           .select("flow_id")
@@ -263,7 +266,10 @@ export function AnalyticsView({
           .eq("event_type", "flow_started")
           .gte("created_at", range.start)
           .lte("created_at", range.end)
-          .not("flow_id", "is", null),
+          .not("flow_id", "is", null)
+        .order("id")
+      ),
+        fetchAll(() =>
         supabase
           .from("analytics_events")
           .select("flow_id")
@@ -271,18 +277,24 @@ export function AnalyticsView({
           .eq("event_type", "flow_completed")
           .gte("created_at", range.start)
           .lte("created_at", range.end)
-          .not("flow_id", "is", null),
+          .not("flow_id", "is", null)
+        .order("id")
+      ),
         supabase
           .from("flows")
           .select("id, name")
           .eq("workspace_id", workspaceId),
+        fetchAll(() =>
         supabase
           .from("contacts")
           .select("created_at")
           .eq("workspace_id", workspaceId)
           .gte("created_at", range.start)
           .lte("created_at", range.end)
-          .order("created_at"),
+          .order("created_at")
+        .order("id")
+      ),
+        fetchAll(() =>
         supabase
           .from("analytics_events")
           .select("event_type, created_at")
@@ -290,7 +302,9 @@ export function AnalyticsView({
           .in("event_type", ["message_sent", "message_failed"])
           .gte("created_at", range.start)
           .lte("created_at", range.end)
-          .order("created_at"),
+          .order("created_at")
+        .order("id")
+      ),
       ]);
 
       setStats({
@@ -459,7 +473,7 @@ export function AnalyticsView({
             />
             <button
               onClick={fetchAnalytics}
-              disabled={!customStart || !customEnd}
+              disabled={!customStart || !customEnd || customStart > customEnd}
               className="rounded-lg bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
             >
               Apply

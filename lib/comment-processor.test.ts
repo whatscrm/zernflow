@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { matchCommentTrigger, type CommentForMatching } from "./comment-processor";
+import { matchCommentTrigger, type CommentForMatching } from "./flow-engine/trigger-matcher";
 import type { Database } from "@/lib/types/database";
 
 type Trigger = Database["public"]["Tables"]["triggers"]["Row"];

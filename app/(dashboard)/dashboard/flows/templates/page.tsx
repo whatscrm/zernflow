@@ -2,7 +2,7 @@ import { getWorkspace } from "@/lib/workspace";
 import { TemplatesView } from "./templates-view";
 
 export default async function TemplatesPage() {
-  const { workspace } = await getWorkspace();
+  await getWorkspace(); // Redirects visitors without a workspace
 
-  return <TemplatesView workspaceId={workspace.id} />;
+  return <TemplatesView />;
 }

@@ -8,6 +8,8 @@ export interface DelayNodeProps {
   label?: string;
   duration?: number;
   unit?: "seconds" | "minutes" | "hours" | "days";
+  waitUntil?: string;
+  waitUntilUtc?: string;
 }
 
 export function DelayNode({ data, selected }: NodeProps) {
@@ -16,8 +18,14 @@ export function DelayNode({ data, selected }: NodeProps) {
   const duration = nodeData.duration || 0;
   const unit = nodeData.unit || "minutes";
 
-  const displayDuration =
-    duration > 0 ? `${duration} ${unit}` : "Not configured";
+  const until = nodeData.waitUntilUtc || nodeData.waitUntil;
+  const configured = !!until || duration > 0;
+
+  const displayDuration = until
+    ? `Until ${new Date(until).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}`
+    : duration > 0
+      ? `${duration} ${unit}`
+      : "Not configured";
 
   return (
     <div
@@ -40,7 +48,7 @@ export function DelayNode({ data, selected }: NodeProps) {
         <p
           className={cn(
             "mt-1 text-xs",
-            duration > 0 ? "text-muted-foreground" : "text-muted-foreground italic"
+            configured ? "text-muted-foreground" : "text-muted-foreground italic"
           )}
         >
           {displayDuration}

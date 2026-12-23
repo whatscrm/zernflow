@@ -15,6 +15,9 @@ import {
   Hourglass,
   Sparkles,
   ListOrdered,
+  HelpCircle,
+  MessageCircle,
+  Send,
 } from "lucide-react";
 import type { DragEvent } from "react";
 
@@ -35,7 +38,7 @@ const categories: PaletteCategory[] = [
   {
     name: "Triggers",
     items: [
-      { type: "trigger", nodeType: "trigger", label: "Keyword Trigger", icon: Zap },
+      { type: "trigger", nodeType: "trigger", label: "Trigger", icon: Zap },
     ],
   },
   {
@@ -48,10 +51,31 @@ const categories: PaletteCategory[] = [
         icon: MessageSquare,
       },
       {
+        type: "action",
+        nodeType: "askQuestion",
+        label: "Ask Question",
+        icon: HelpCircle,
+        actionType: "askQuestion",
+      },
+      {
         type: "aiResponse",
         nodeType: "aiResponse",
         label: "AI Response",
         icon: Sparkles,
+      },
+      {
+        type: "action",
+        nodeType: "commentReply",
+        label: "Comment Reply",
+        icon: MessageCircle,
+        actionType: "commentReply",
+      },
+      {
+        type: "action",
+        nodeType: "privateReply",
+        label: "Private Reply",
+        icon: Send,
+        actionType: "privateReply",
       },
     ],
   },

@@ -27,7 +27,10 @@ export type TriggerType =
   | "quick_reply"
   | "welcome"
   | "default"
-  | "comment_keyword";
+  | "comment_keyword"
+  | "story_reply"
+  | "story_mention"
+  | "ref_link";
 export type FlowSessionStatus =
   | "active"
   | "completed"
@@ -51,7 +54,10 @@ export type NodeType =
   | "abSplit"
   | "smartDelay"
   | "aiResponse"
-  | "enrollSequence";
+  | "enrollSequence"
+  | "askQuestion"
+  /** Palette wrapper: the real type is in data.actionType (see normalizeNode). */
+  | "action";
 
 export type SequenceStatus = "draft" | "active" | "paused";
 export type SequenceEnrollmentStatus = "active" | "completed" | "cancelled";
@@ -69,6 +75,11 @@ export interface Database {
     Tables: {
       workspaces: {
         Row: {
+          automation_enabled: boolean;
+          human_pause_hours: number;
+          ai_knowledge: string | null;
+          business_hours: Json | null;
+          saved_replies: Json;
           id: string;
           name: string;
           slug: string;
@@ -80,6 +91,11 @@ export interface Database {
           updated_at: string;
         };
         Insert: {
+          automation_enabled?: boolean;
+          human_pause_hours?: number;
+          ai_knowledge?: string | null;
+          business_hours?: Json | null;
+          saved_replies?: Json;
           id?: string;
           name: string;
           slug: string;
@@ -91,6 +107,11 @@ export interface Database {
           updated_at?: string;
         };
         Update: {
+          automation_enabled?: boolean;
+          human_pause_hours?: number;
+          ai_knowledge?: string | null;
+          business_hours?: Json | null;
+          saved_replies?: Json;
           id?: string;
           name?: string;
           slug?: string;
@@ -553,6 +574,7 @@ export interface Database {
           updated_at?: string;
         };
         Update: {
+          flow_id?: string;
           status?: FlowSessionStatus;
           current_node_id?: string | null;
           variables?: Json;
@@ -588,6 +610,10 @@ export interface Database {
       };
       conversations: {
         Row: {
+          automation_paused_until: string | null;
+          last_inbound_at: string | null;
+          needs_human: boolean;
+          handoff_note: string | null;
           id: string;
           workspace_id: string;
           channel_id: string;
@@ -604,6 +630,10 @@ export interface Database {
           updated_at: string;
         };
         Insert: {
+          automation_paused_until?: string | null;
+          last_inbound_at?: string | null;
+          needs_human?: boolean;
+          handoff_note?: string | null;
           id?: string;
           workspace_id: string;
           channel_id: string;
@@ -620,6 +650,10 @@ export interface Database {
           updated_at?: string;
         };
         Update: {
+          automation_paused_until?: string | null;
+          last_inbound_at?: string | null;
+          needs_human?: boolean;
+          handoff_note?: string | null;
           late_conversation_id?: string | null;
           status?: ConversationStatus;
           assigned_to?: string | null;
@@ -825,6 +859,7 @@ export interface Database {
           created_at?: string;
         };
         Update: {
+          run_at?: string;
           status?: JobStatus;
           attempts?: number;
           last_error?: string | null;
@@ -968,6 +1003,12 @@ export interface Database {
           },
         ];
       };
+      system_heartbeats: {
+        Row: { name: string; last_run_at: string };
+        Insert: { name: string; last_run_at?: string };
+        Update: { last_run_at?: string };
+        Relationships: [];
+      };
       webhook_events: {
         Row: {
           event_id: string;
@@ -1022,6 +1063,7 @@ export interface Database {
       };
       sequence_enrollments: {
         Row: {
+          claimed_at: string | null;
           id: string;
           sequence_id: string;
           contact_id: string;
@@ -1033,6 +1075,7 @@ export interface Database {
           completed_at: string | null;
         };
         Insert: {
+          claimed_at?: string | null;
           id?: string;
           sequence_id: string;
           contact_id: string;
@@ -1044,6 +1087,9 @@ export interface Database {
           completed_at?: string | null;
         };
         Update: {
+          channel_id?: string;
+          enrolled_at?: string;
+          claimed_at?: string | null;
           current_step_index?: number;
           status?: SequenceEnrollmentStatus;
           next_step_at?: string | null;

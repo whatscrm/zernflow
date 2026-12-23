@@ -10,6 +10,7 @@ interface DelayPanelData {
   duration?: number;
   unit?: DelayUnit;
   waitUntil?: string;
+  waitUntilUtc?: string;
   [key: string]: unknown;
 }
 
@@ -38,15 +39,22 @@ export function DelayPanel({ data: rawData, onChange }: DelayPanelProps) {
   const data = rawData as DelayPanelData;
   const duration = data.duration || 0;
   const unit = data.unit || "minutes";
-  const [mode, setMode] = useState<DelayMode>(data.waitUntil ? "until" : "duration");
+  const [mode, setMode] = useState<DelayMode>(data.waitUntil !== undefined ? "until" : "duration");
 
   const handleModeChange = useCallback(
     (newMode: DelayMode) => {
       setMode(newMode);
       if (newMode === "duration") {
-        onChange({ duration: data.duration || 5, unit: data.unit || "minutes", waitUntil: undefined });
+        onChange({
+          ...data,
+          duration: data.duration || 5,
+          unit: data.unit || "minutes",
+          waitUntil: undefined,
+          waitUntilUtc: undefined,
+        });
       } else {
-        onChange({ ...data, waitUntil: data.waitUntil || "" });
+        // Empty, not missing: publishing then points out that the date is not set.
+        onChange({ ...data, waitUntil: data.waitUntil ?? "" });
       }
     },
     [data, onChange]
@@ -55,9 +63,15 @@ export function DelayPanel({ data: rawData, onChange }: DelayPanelProps) {
   const applyPreset = useCallback(
     (preset: { duration: number; unit: DelayUnit }) => {
       setMode("duration");
-      onChange({ duration: preset.duration, unit: preset.unit, waitUntil: undefined });
+      onChange({
+        ...data,
+        duration: preset.duration,
+        unit: preset.unit,
+        waitUntil: undefined,
+        waitUntilUtc: undefined,
+      });
     },
-    [onChange]
+    [data, onChange]
   );
 
   return (
@@ -108,16 +122,16 @@ export function DelayPanel({ data: rawData, onChange }: DelayPanelProps) {
                 min={0}
                 value={duration}
                 onChange={(e) =>
-                  onChange({ ...data, duration: Math.max(0, parseInt(e.target.value) || 0), waitUntil: undefined })
+                  onChange({ ...data, duration: Math.max(0, parseInt(e.target.value) || 0), waitUntil: undefined, waitUntilUtc: undefined })
                 }
                 className="w-24 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground focus:border-purple-500 focus:outline-none focus:ring-1 focus:ring-purple-500"
               />
               <select
                 value={unit}
                 onChange={(e) =>
-                  onChange({ ...data, unit: e.target.value as DelayUnit, waitUntil: undefined })
+                  onChange({ ...data, unit: e.target.value as DelayUnit, waitUntil: undefined, waitUntilUtc: undefined })
                 }
-                className="flex-1 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground focus:border-purple-500 focus:outline-none focus:ring-1 focus:ring-purple-500"
+                className="min-w-0 flex-1 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground focus:border-purple-500 focus:outline-none focus:ring-1 focus:ring-purple-500"
               >
                 {unitOptions.map((u) => (
                   <option key={u.value} value={u.value}>
@@ -164,11 +178,18 @@ export function DelayPanel({ data: rawData, onChange }: DelayPanelProps) {
           <input
             type="datetime-local"
             value={data.waitUntil || ""}
-            onChange={(e) => onChange({ ...data, waitUntil: e.target.value })}
+            onChange={(e) =>
+              // The server runs in UTC, so the exact moment is stored next to the local time
+              onChange({
+                ...data,
+                waitUntil: e.target.value,
+                waitUntilUtc: e.target.value ? new Date(e.target.value).toISOString() : undefined,
+              })
+            }
             className="w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground focus:border-purple-500 focus:outline-none focus:ring-1 focus:ring-purple-500"
           />
           <p className="mt-1.5 text-xs text-muted-foreground">
-            The flow will pause until this specific date and time.
+            Your local time. If it has already passed, the flow goes on right away.
           </p>
         </div>
       )}
@@ -182,10 +203,15 @@ export function DelayPanel({ data: rawData, onChange }: DelayPanelProps) {
               ? `Wait ${duration} ${unit} before continuing`
               : "No delay configured"
             : data.waitUntil
-              ? `Wait until ${new Date(data.waitUntil).toLocaleString()}`
+              ? `Wait until ${new Date(data.waitUntilUtc || data.waitUntil).toLocaleString()}`
               : "No date selected"}
         </p>
       </div>
+
+      <p className="text-xs text-muted-foreground">
+        Waits longer than 10 seconds need the scheduler (cron) to be set up, or the flow never
+        continues.
+      </p>
     </div>
   );
 }

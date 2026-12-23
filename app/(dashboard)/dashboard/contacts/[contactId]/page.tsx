@@ -10,6 +10,8 @@ import {
   MessageSquare,
 } from "lucide-react";
 import { PlatformIcon } from "@/components/platform-icon";
+import { platformLabel } from "@/lib/platforms";
+import { ContactActions } from "./contact-actions";
 
 export default async function ContactDetailPage({
   params,
@@ -19,7 +21,7 @@ export default async function ContactDetailPage({
   const { contactId } = await params;
   const { workspace, supabase } = await getWorkspace();
 
-  const [contactRes, channelsRes, conversationsRes, customFieldsRes] =
+  const [contactRes, channelsRes, conversationsRes, customFieldsRes, sequencesRes] =
     await Promise.all([
       supabase
         .from("contacts")
@@ -33,14 +35,22 @@ export default async function ContactDetailPage({
         .eq("contact_id", contactId),
       supabase
         .from("conversations")
-        .select("id, platform, status, last_message_at, last_message_preview")
+        .select(
+          "id, platform, status, last_message_at, last_message_preview, channel_id, late_conversation_id, channels(display_name, username)"
+        )
         .eq("contact_id", contactId)
         .eq("workspace_id", workspace.id)
-        .order("last_message_at", { ascending: false }),
+        .order("last_message_at", { ascending: false, nullsFirst: false }),
       supabase
         .from("contact_custom_fields")
         .select("value, custom_field_definitions(name, slug, field_type)")
         .eq("contact_id", contactId),
+      supabase
+        .from("sequences")
+        .select("id, name")
+        .eq("workspace_id", workspace.id)
+        .eq("status", "active")
+        .order("name"),
     ]);
 
   if (!contactRes.data) notFound();
@@ -52,6 +62,21 @@ export default async function ContactDetailPage({
   const tags = contact.contact_tags
     .map((ct: { tags: unknown }) => ct.tags)
     .filter(Boolean) as { id: string; name: string; color: string | null }[];
+
+  // A sequence writes into an existing DM thread
+  const sequenceChannels = conversations
+    .filter((c) => c.late_conversation_id)
+    .map((c) => {
+      const channel = c.channels as unknown as {
+        display_name: string | null;
+        username: string | null;
+      } | null;
+      const account = channel?.display_name ?? channel?.username;
+      return {
+        id: c.channel_id,
+        label: account ? `${platformLabel(c.platform)} · ${account}` : platformLabel(c.platform),
+      };
+    });
 
   function formatDate(dateStr: string | null): string {
     if (!dateStr) return "Never";
@@ -140,6 +165,13 @@ export default async function ContactDetailPage({
             ))}
           </div>
         )}
+
+        <ContactActions
+          contactId={contact.id}
+          isSubscribed={contact.is_subscribed}
+          sequences={sequencesRes.data ?? []}
+          channels={sequenceChannels}
+        />
       </div>
 
       {/* Content */}
@@ -202,7 +234,7 @@ export default async function ContactDetailPage({
                 {conversations.map((conv) => (
                   <Link
                     key={conv.id}
-                    href="/dashboard/inbox"
+                    href={`/dashboard/inbox?conversation=${conv.id}`}
                     className="flex items-start gap-3 rounded-lg border border-border p-3 transition-colors hover:bg-accent/50"
                   >
                     <PlatformIcon

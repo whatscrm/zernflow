@@ -1,8 +1,14 @@
 import { getWorkspace } from "@/lib/workspace";
 import Link from "next/link";
-import { GitBranch, Sparkles, Plug } from "lucide-react";
+import { GitBranch, Sparkles, Plug, Search } from "lucide-react";
 import { CreateFlowButton } from "@/components/create-flow-button";
-import { ImportFlowButton, ExportFlowButton, DeleteFlowButton } from "@/components/flow-actions";
+import {
+  ImportFlowButton,
+  ExportFlowButton,
+  DeleteFlowButton,
+  DuplicateFlowButton,
+  UnpublishFlowButton,
+} from "@/components/flow-actions";
 import type { FlowStatus } from "@/lib/types/database";
 
 const statusConfig: Record<FlowStatus, { label: string; classes: string }> = {
@@ -33,10 +39,16 @@ function formatDate(dateString: string) {
   });
 }
 
-export default async function FlowsPage() {
+export default async function FlowsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ q?: string | string[] }>;
+}) {
+  const { q } = await searchParams;
+  const query = (typeof q === "string" ? q : "").trim();
   const { workspace, supabase } = await getWorkspace();
 
-  const [{ data: flows }, { count: channelCount }] = await Promise.all([
+  const [{ data: allFlows }, { count: channelCount }] = await Promise.all([
     supabase
       .from("flows")
       .select("id, name, description, status, updated_at, version, nodes, edges")
@@ -48,6 +60,9 @@ export default async function FlowsPage() {
       .eq("workspace_id", workspace.id)
       .eq("is_active", true),
   ]);
+  const flows = (allFlows ?? []).filter((f) =>
+    `${f.name} ${f.description ?? ""}`.toLowerCase().includes(query.toLowerCase())
+  );
 
   return (
     <div className="flex h-full flex-col">
@@ -75,7 +90,7 @@ export default async function FlowsPage() {
 
       <div className="flex-1 overflow-auto px-8 py-6">
       {(channelCount ?? 0) === 0 && (
-        <div className="mt-6 flex items-center gap-4 rounded-xl border border-dashed border-border bg-card p-5">
+        <div className="mb-6 flex items-center gap-4 rounded-xl border border-dashed border-border bg-card p-5">
           <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary/10">
             <Plug className="h-5 w-5 text-primary" />
           </div>
@@ -94,7 +109,29 @@ export default async function FlowsPage() {
         </div>
       )}
 
-      {!flows || flows.length === 0 ? (
+      {!!allFlows?.length && (
+        <form className="relative max-w-sm">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <input
+            type="search"
+            name="q"
+            key={query}
+            defaultValue={query}
+            placeholder="Search flows, then press Enter"
+            aria-label="Search flows"
+            className="w-full rounded-lg border border-border bg-background py-2 pl-9 pr-3 text-sm placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+          />
+        </form>
+      )}
+
+      {flows.length === 0 && query ? (
+        <p className="mt-8 text-sm text-muted-foreground">
+          No flows match “{query}”.{" "}
+          <Link href="/dashboard/flows" className="font-medium text-primary hover:underline">
+            Show all
+          </Link>
+        </p>
+      ) : flows.length === 0 ? (
         <div className="mt-12 rounded-xl border border-dashed border-border p-12 text-center">
           <GitBranch className="mx-auto h-10 w-10 text-muted-foreground" />
           <h2 className="mt-4 text-lg font-semibold">No flows yet</h2>
@@ -138,14 +175,16 @@ export default async function FlowsPage() {
                       </p>
                     </div>
                   </div>
+                </div>
+                <div className="mt-4 flex items-center justify-between gap-2">
+                  <p className="text-xs text-muted-foreground">Updated {formatDate(flow.updated_at)}</p>
                   <div className="flex items-center gap-1">
+                    {flow.status === "published" && <UnpublishFlowButton flow={flow} />}
+                    <DuplicateFlowButton flow={flow} />
                     <ExportFlowButton flow={flow} />
                     <DeleteFlowButton flow={flow} />
                   </div>
                 </div>
-                <p className="mt-4 text-xs text-muted-foreground">
-                  Updated {formatDate(flow.updated_at)}
-                </p>
               </Link>
             );
           })}

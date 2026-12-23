@@ -3,13 +3,7 @@
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { Zap } from "lucide-react";
 import { cn } from "@/lib/utils";
-
-export interface TriggerNodeProps {
-  label?: string;
-  triggerType?: string;
-  keywords?: Array<{ value: string; matchType: string }>;
-  alsoMatchInDms?: boolean;
-}
+import { triggerKeywords } from "../panels/trigger-data";
 
 const triggerLabels: Record<string, string> = {
   keyword: "Keyword",
@@ -17,13 +11,27 @@ const triggerLabels: Record<string, string> = {
   quick_reply: "Quick Reply",
   welcome: "Welcome Message",
   default: "Default Reply",
-  comment_keyword: "Comment Keyword",
+  comment_keyword: "Comment",
+  story_reply: "Story Reply",
+  story_mention: "Story Mention",
+  ref_link: "Link (ref)",
 };
 
 export function TriggerNode({ data, selected }: NodeProps) {
-  const nodeData = data as TriggerNodeProps;
+  const nodeData = data as { label?: string; triggerType?: string; alsoMatchInDms?: boolean; anyComment?: boolean; ref?: string };
   const triggerType = nodeData.triggerType || "keyword";
   const label = nodeData.label || triggerLabels[triggerType] || "Trigger";
+  const usesKeywords =
+    triggerType === "keyword" ||
+    triggerType === "story_reply" ||
+    (triggerType === "comment_keyword" && !nodeData.anyComment);
+  const keywords = usesKeywords ? triggerKeywords(data) : [];
+  const detail =
+    triggerType === "comment_keyword" && nodeData.anyComment
+      ? "Any comment"
+      : triggerType === "ref_link" && nodeData.ref
+        ? `ref=${nodeData.ref}`
+        : triggerLabels[triggerType] || triggerType;
 
   return (
     <div
@@ -45,19 +53,19 @@ export function TriggerNode({ data, selected }: NodeProps) {
             </span>
           )}
         </div>
-        {nodeData.keywords && nodeData.keywords.length > 0 && (
+        {keywords.length > 0 && (
           <p className="mt-1 text-xs text-muted-foreground">
             Keywords:{" "}
-            {nodeData.keywords
+            {keywords
               .slice(0, 3)
               .map((k) => k.value)
               .join(", ")}
-            {nodeData.keywords.length > 3 && ` +${nodeData.keywords.length - 3} more`}
+            {keywords.length > 3 && ` +${keywords.length - 3} more`}
           </p>
         )}
-        {!nodeData.keywords?.length && triggerType !== "keyword" && (
+        {keywords.length === 0 && triggerType !== "keyword" && (
           <p className="mt-1 text-xs text-muted-foreground">
-            {triggerLabels[triggerType] || triggerType}
+            {detail}
           </p>
         )}
       </div>

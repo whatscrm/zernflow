@@ -57,7 +57,8 @@ Create a free project at [supabase.com](https://supabase.com). Then run the SQL 
 ```bash
 # Run every numbered file in supabase/migrations/ in order, 00001 upwards.
 # Skipping later ones leaves features broken: 00016, for example, is what
-# lets a WhatsApp channel be stored at all.
+# lets a WhatsApp channel be stored at all. Upgrading an existing install?
+# Run only the files you have not run yet (00017 is the latest).
 ```
 
 3. **Configure environment**
@@ -78,7 +79,11 @@ CRON_SECRET=your-cron-secret              # For sequence processor + job schedul
 
 After starting the app, go to **Settings** to enter your Zernio API key and (optionally) AI Gateway key.
 
-4. **Run**
+4. **Start the scheduler**
+
+Delays, "no reply" timers, sequences and broadcasts need something to call `/api/cron/jobs` every minute. Vercel's free plan has no frequent cron jobs, so Supabase does it: fill in your app URL and `CRON_SECRET` in `supabase/cron.sql` and run it once in the SQL editor. **Settings** shows a warning while the scheduler is not running.
+
+5. **Run**
 
 ```bash
 npm run dev
@@ -139,6 +144,17 @@ Recv.  Engine     Chat           Processor
 | Comment Reply | Public reply to comments |
 | Private Reply | Instagram comment-to-DM |
 
+## When the Bot Replies, and When It Doesn't
+
+- Nothing is sent unless a **published** flow matches. Saving a draft changes nothing for customers.
+- Keywords match whole words, so "hi" does not fire on "shipping". Blank keywords never match.
+- The default reply is sent at most once per contact per day unless you choose otherwise, and never for story mentions, reactions, stickers or photos.
+- Welcome messages go only to people you have never exchanged a message with.
+- When someone on your team replies, from the inbox or the Instagram app, the bot stays quiet in that chat (24 hours by default, see **Settings**).
+- STOP opts a contact out of everything they did not ask for.
+- Sequences and broadcasts respect Meta's 24-hour window.
+- **Settings > Automation** turns every automatic message off at once.
+
 ## Project Structure
 
 ```
@@ -164,7 +180,7 @@ zernflow/
 │   ├── actions/             # Server actions (team, sequences, workspace)
 │   └── types/               # TypeScript types
 └── supabase/
-    └── migrations/          # SQL schema + RLS policies (00001-00009)
+    └── migrations/          # SQL schema + RLS policies (00001-00017)
 ```
 
 ## Contributing

@@ -1,13 +1,17 @@
 "use client";
 
 import { useState } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { Users, XCircle, Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { cancelEnrollment } from "@/lib/actions/sequences";
 
 interface Enrollment {
   id: string;
+  contactId: string;
   contactName: string;
+  nextStepAt: string | null;
   currentStepIndex: number;
   status: "active" | "completed" | "cancelled";
   enrolledAt: string;
@@ -40,24 +44,38 @@ function formatDate(dateStr: string) {
   });
 }
 
+function progress(e: Enrollment, stepCount: number, paused: boolean): string {
+  if (e.status === "completed") return "All steps done";
+  const step = `Step ${Math.min(e.currentStepIndex + 1, stepCount)} of ${stepCount}`;
+  if (e.status === "cancelled") return `Stopped at step ${e.currentStepIndex + 1}`;
+  if (paused) return `${step}, waiting while the sequence is paused`;
+  return e.nextStepAt ? `${step}, next ${formatDate(e.nextStepAt)}` : step;
+}
+
 export function EnrollmentList({
-  enrollments: initial,
+  enrollments,
+  total,
+  stepCount,
+  sequenceStatus,
 }: {
   enrollments: Enrollment[];
+  total: number;
+  stepCount: number;
+  sequenceStatus: "draft" | "active" | "paused";
 }) {
-  const [enrollments, setEnrollments] = useState(initial);
+  const router = useRouter();
   const [cancelling, setCancelling] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   async function handleCancel(enrollmentId: string) {
     setCancelling(enrollmentId);
-    const result = await cancelEnrollment(enrollmentId);
-
-    if (!result.error) {
-      setEnrollments((prev) =>
-        prev.map((e) =>
-          e.id === enrollmentId ? { ...e, status: "cancelled" as const } : e
-        )
-      );
+    setError(null);
+    try {
+      const result = await cancelEnrollment(enrollmentId);
+      if (result.error) setError(result.error);
+      else router.refresh();
+    } catch {
+      setError("Could not cancel the enrollment. Try again.");
     }
     setCancelling(null);
   }
@@ -67,8 +85,15 @@ export function EnrollmentList({
       <div className="mx-auto max-w-2xl">
         <h2 className="text-lg font-semibold">Enrollments</h2>
         <p className="mt-1 text-sm text-muted-foreground">
-          Contacts currently in this sequence
+          Contacts in this sequence now or before. Someone who unsubscribes, or
+          whose reply window has closed, is taken out automatically.
         </p>
+        {total > enrollments.length && (
+          <p className="mt-1 text-xs text-muted-foreground">
+            Showing {enrollments.length} of {total}, active ones first
+          </p>
+        )}
+        {error && <p className="mt-2 text-sm text-destructive">{error}</p>}
 
         {enrollments.length === 0 ? (
           <div className="mt-6 rounded-lg border border-dashed border-border p-8 text-center">
@@ -77,7 +102,7 @@ export function EnrollmentList({
               No contacts enrolled yet
             </p>
             <p className="mt-1 text-xs text-muted-foreground/70">
-              Contacts can be enrolled via flows or manually
+              Add contacts from a flow or from their contact page
             </p>
           </div>
         ) : (
@@ -92,11 +117,14 @@ export function EnrollmentList({
                   className="flex items-center gap-4 px-4 py-3"
                 >
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm font-medium">
+                    <Link
+                      href={`/dashboard/contacts/${enrollment.contactId}`}
+                      className="block truncate text-sm font-medium hover:underline"
+                    >
                       {enrollment.contactName}
-                    </p>
-                    <p className="text-xs text-muted-foreground">
-                      Step {enrollment.currentStepIndex + 1}
+                    </Link>
+                    <p className="text-xs text-muted-foreground" suppressHydrationWarning>
+                      {progress(enrollment, stepCount, sequenceStatus !== "active")}
                       <span className="mx-1.5">-</span>
                       Enrolled {formatDate(enrollment.enrolledAt)}
                     </p>

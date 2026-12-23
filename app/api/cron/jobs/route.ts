@@ -2,6 +2,16 @@ import { NextRequest, NextResponse } from "next/server";
 import { createServiceClient } from "@/lib/supabase/server";
 import { FlowLoadError, resumeSession } from "@/lib/flow-engine/engine";
 import type { Json } from "@/lib/types/database";
+import { sendMessage } from "@/lib/outbound";
+import { startDueBroadcasts } from "@/lib/broadcasts";
+import { processSequenceSteps } from "@/lib/sequence-processor";
+import { interpolate, firstNameOf } from "@/lib/flow-engine/variables";
+
+export const maxDuration = 60;
+
+const BATCH_SIZE = 20;
+/** No new job starts after this, so the function ends before its time limit. */
+const RUN_BUDGET_MS = 35_000;
 
 // Signals the handler to skip retry/backoff and route straight to the
 // failed + settle branch (which performs/re-attempts the session cancel).
@@ -29,9 +39,9 @@ function wasSessionWrittenRecently(updatedAt: string): boolean {
 }
 
 /**
- * Cron job handler that processes scheduled jobs.
- * Call via Vercel Cron or external cron every 10-30 seconds.
- * GET /api/cron/jobs?key=CRON_SECRET
+ * The one scheduler endpoint: flow timers, broadcasts and sequences.
+ * Call it every minute, e.g. from Supabase (see supabase/cron.sql).
+ * GET /api/cron/jobs with "Authorization: Bearer CRON_SECRET" (or ?key=)
  */
 export async function GET(request: NextRequest) {
   // Simple auth via query param or header
@@ -46,6 +56,13 @@ export async function GET(request: NextRequest) {
 
   const supabase = await createServiceClient();
 
+  const deadline = Date.now() + RUN_BUDGET_MS;
+
+  // Lets the UI tell whether a scheduler is set up at all.
+  await supabase
+    .from("system_heartbeats")
+    .upsert({ name: "scheduler", last_run_at: new Date().toISOString() });
+
   // Prune the webhook idempotency ledger; ids only matter for Zernio's retry
   // window (hours), so anything older than 48h is dead weight.
   await supabase
@@ -53,140 +70,154 @@ export async function GET(request: NextRequest) {
     .delete()
     .lt("received_at", new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString());
 
-  // Pick up pending jobs that are due, plus 'processing' jobs whose claim is
-  // stale: if the claim UPDATE commits but the response is lost, nothing else
-  // ever re-reads that status and the job would be stranded forever. Five
-  // minutes is far beyond any real processing time here. The is.null arm
-  // covers rows claimed without a claimed_at stamp (strands from before
-  // migration 00015's backfill, or claims by a not-yet-redeployed invocation
-  // during a deploy; a lt. comparison is NULL-hostile and would skip them
-  // forever). Those rows are NOT processed directly, only stamped, see below.
-  const staleClaimCutoff = new Date(Date.now() - STALE_INVOCATION_MS).toISOString();
-  const { data: jobs, error } = await supabase
-    .from("scheduled_jobs")
-    .select("*")
-    .or(
-      `status.eq.pending,and(status.eq.processing,or(claimed_at.lt.${staleClaimCutoff},claimed_at.is.null))`
-    )
-    .lte("run_at", new Date().toISOString())
-    .order("run_at", { ascending: true })
-    .limit(20);
-
-  if (error || !jobs) {
-    return NextResponse.json({ error: "Failed to fetch jobs" }, { status: 500 });
+  try {
+    await startDueBroadcasts(supabase);
+  } catch (err) {
+    console.error("Failed to start scheduled broadcasts:", err);
   }
 
   let processed = 0;
   let failed = 0;
+  let total = 0;
   const maxAttempts = 3;
 
-  for (const job of jobs) {
-    // A 'processing' row without claimed_at cannot be aged: it is either a
-    // pre-backfill strand or a live claim by an old-code invocation that
-    // never stamped claimed_at (deploy window). Processing it now could
-    // double-process against that live invocation (duplicate sends), so just
-    // start the staleness clock; the lt arm reclaims it next run once it is
-    // provably stale.
-    if (job.status === "processing" && !job.claimed_at) {
-      const { error: stampError } = await supabase
-        .from("scheduled_jobs")
-        .update({ claimed_at: new Date().toISOString() })
-        .eq("id", job.id)
-        .eq("status", "processing")
-        .is("claimed_at", null);
-      if (stampError) {
-        console.error(
-          `Failed to stamp claimed_at on unaged job ${job.id}:`,
-          stampError
-        );
-      }
-      continue;
-    }
-
-    // A hung invocation (e.g. an httpRequest node on a never-responding
-    // endpoint) never reaches the catch block, so the attempts cap there
-    // cannot fire; without this guard the stale-claim reclaim would re-run
-    // such a poison job forever, incrementing attempts unboundedly.
-    if (job.attempts >= maxAttempts) {
-      await failJobAndSettleSession({
-        supabase,
-        job,
-        errorMessage: `Exceeded ${maxAttempts} attempts (stale claim reclaimed)`,
-        onlyIfStuckOnDelayNode: true,
-      });
-      failed++;
-      continue;
-    }
-
-    // Mark as processing; .select() returns the updated row so we can verify
-    // the claim (overlapping cron runs would otherwise both process the job).
-    // Matching attempts too makes this a CAS: once another run bumps attempts,
-    // a stale snapshot can never re-claim the job, even after that run
-    // requeues it as pending, so backoff and the attempt count are respected.
-    const { data: claimed, error: claimError } = await supabase
+  while (Date.now() < deadline) {
+    // Pick up pending jobs that are due, plus 'processing' jobs whose claim is
+    // stale: if the claim UPDATE commits but the response is lost, nothing else
+    // ever re-reads that status and the job would be stranded forever. Five
+    // minutes is far beyond any real processing time here. The is.null arm
+    // covers rows claimed without a claimed_at stamp (strands from before
+    // migration 00015's backfill, or claims by a not-yet-redeployed invocation
+    // during a deploy; a lt. comparison is NULL-hostile and would skip them
+    // forever). Those rows are NOT processed directly, only stamped, see below.
+    const staleClaimCutoff = new Date(Date.now() - STALE_INVOCATION_MS).toISOString();
+    const { data: jobs, error } = await supabase
       .from("scheduled_jobs")
-      .update({
-        status: "processing",
-        attempts: job.attempts + 1,
-        claimed_at: new Date().toISOString(),
-      })
-      .eq("id", job.id)
-      .eq("status", job.status) // Optimistic lock (pending, or stale-claim reclaim)
-      .eq("attempts", job.attempts)
-      .select();
+      .select("*")
+      .or(
+        `status.eq.pending,and(status.eq.processing,or(claimed_at.lt.${staleClaimCutoff},claimed_at.is.null))`
+      )
+      .lte("run_at", new Date().toISOString())
+      .order("run_at", { ascending: true })
+      .limit(BATCH_SIZE);
 
-    if (claimError) {
-      // Unknown outcome: the UPDATE may have committed with only the response
-      // lost. Skip; if it did commit, the stale-claim reclaim above picks the
-      // job up again once claimed_at ages past the cutoff.
-      console.error(`Failed to claim job ${job.id}:`, claimError);
-      continue;
+    if (error || !jobs) {
+      return NextResponse.json({ error: "Failed to fetch jobs" }, { status: 500 });
     }
-    if (!claimed || claimed.length === 0) continue; // Claim lost to another run
 
-    try {
-      await processJob(supabase, job);
-      await supabase
-        .from("scheduled_jobs")
-        .update({ status: "completed" })
-        .eq("id", job.id);
-      processed++;
-    } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
+    if (jobs.length === 0) break;
+    total += jobs.length;
 
-      if (err instanceof SessionRecheckError) {
-        // Requeue past the recency window and undo the claim's attempts bump:
-        // a recheck is not a failure, and letting rechecks exhaust attempts
-        // would route a possibly-live session into the terminal cancel below.
-        await supabase
+    for (const job of jobs) {
+      if (Date.now() >= deadline) break;
+      // A 'processing' row without claimed_at cannot be aged: it is either a
+      // pre-backfill strand or a live claim by an old-code invocation that
+      // never stamped claimed_at (deploy window). Processing it now could
+      // double-process against that live invocation (duplicate sends), so just
+      // start the staleness clock; the lt arm reclaims it next run once it is
+      // provably stale.
+      if (job.status === "processing" && !job.claimed_at) {
+        const { error: stampError } = await supabase
           .from("scheduled_jobs")
-          .update({
-            status: "pending",
-            run_at: new Date(Date.now() + STALE_INVOCATION_MS).toISOString(),
-            attempts: job.attempts,
-            last_error: errorMessage,
-          })
-          .eq("id", job.id);
-      } else if (job.attempts + 1 >= maxAttempts || err instanceof SessionCancelError) {
-        await failJobAndSettleSession({ supabase, job, errorMessage });
-      } else {
-        // Retry with backoff
-        const backoffMs = Math.pow(2, job.attempts + 1) * 5000;
-        const retryAt = new Date(Date.now() + backoffMs).toISOString();
-        await supabase
-          .from("scheduled_jobs")
-          .update({
-            status: "pending",
-            run_at: retryAt,
-            last_error: errorMessage,
-          })
-          .eq("id", job.id);
+          .update({ claimed_at: new Date().toISOString() })
+          .eq("id", job.id)
+          .eq("status", "processing")
+          .is("claimed_at", null);
+        if (stampError) {
+          console.error(
+            `Failed to stamp claimed_at on unaged job ${job.id}:`,
+            stampError
+          );
+        }
+        continue;
       }
-      failed++;
+
+      // A hung invocation (e.g. an httpRequest node on a never-responding
+      // endpoint) never reaches the catch block, so the attempts cap there
+      // cannot fire; without this guard the stale-claim reclaim would re-run
+      // such a poison job forever, incrementing attempts unboundedly.
+      if (job.attempts >= maxAttempts) {
+        await failJobAndSettleSession({
+          supabase,
+          job,
+          errorMessage: `Exceeded ${maxAttempts} attempts (stale claim reclaimed)`,
+          onlyIfStuckOnDelayNode: true,
+        });
+        failed++;
+        continue;
+      }
+
+      // Mark as processing; .select() returns the updated row so we can verify
+      // the claim (overlapping cron runs would otherwise both process the job).
+      // Matching attempts too makes this a CAS: once another run bumps attempts,
+      // a stale snapshot can never re-claim the job, even after that run
+      // requeues it as pending, so backoff and the attempt count are respected.
+      const { data: claimed, error: claimError } = await supabase
+        .from("scheduled_jobs")
+        .update({
+          status: "processing",
+          attempts: job.attempts + 1,
+          claimed_at: new Date().toISOString(),
+        })
+        .eq("id", job.id)
+        .eq("status", job.status) // Optimistic lock (pending, or stale-claim reclaim)
+        .eq("attempts", job.attempts)
+        .select();
+
+      if (claimError) {
+        // Unknown outcome: the UPDATE may have committed with only the response
+        // lost. Skip; if it did commit, the stale-claim reclaim above picks the
+        // job up again once claimed_at ages past the cutoff.
+        console.error(`Failed to claim job ${job.id}:`, claimError);
+        continue;
+      }
+      if (!claimed || claimed.length === 0) continue; // Claim lost to another run
+
+      try {
+        await processJob(supabase, job);
+        await supabase
+          .from("scheduled_jobs")
+          .update({ status: "completed" })
+          .eq("id", job.id);
+        processed++;
+      } catch (err) {
+        const errorMessage = err instanceof Error ? err.message : String(err);
+
+        if (err instanceof SessionRecheckError) {
+          // Requeue past the recency window and undo the claim's attempts bump:
+          // a recheck is not a failure, and letting rechecks exhaust attempts
+          // would route a possibly-live session into the terminal cancel below.
+          await supabase
+            .from("scheduled_jobs")
+            .update({
+              status: "pending",
+              run_at: new Date(Date.now() + STALE_INVOCATION_MS).toISOString(),
+              attempts: job.attempts,
+              last_error: errorMessage,
+            })
+            .eq("id", job.id);
+        } else if (job.attempts + 1 >= maxAttempts || err instanceof SessionCancelError) {
+          await failJobAndSettleSession({ supabase, job, errorMessage });
+        } else {
+          // Retry with backoff
+          const backoffMs = Math.pow(2, job.attempts + 1) * 5000;
+          const retryAt = new Date(Date.now() + backoffMs).toISOString();
+          await supabase
+            .from("scheduled_jobs")
+            .update({
+              status: "pending",
+              run_at: retryAt,
+              last_error: errorMessage,
+            })
+            .eq("id", job.id);
+        }
+        failed++;
+      }
     }
   }
 
-  return NextResponse.json({ processed, failed, total: jobs.length });
+  const sequences = await processSequenceSteps(supabase, deadline + 10_000);
+  return NextResponse.json({ processed, failed, total, sequences });
 }
 
 // Marks a job out of retries as failed. A failed resume_flow job would leave
@@ -379,9 +410,7 @@ async function processJob(
         conversationId: string;
         workspaceId: string;
         nodeId: string;
-        lateConversationId?: string | null;
-        lateAccountId?: string | null;
-        variables?: Record<string, string> | null;
+        waitingUntil?: string;
       };
 
       // Check if session is still active
@@ -437,6 +466,16 @@ async function processJob(
         );
       }
 
+      // Same node, but parked again since (a loop, or a question asked twice):
+      // that wait has its own timer.
+      if (
+        payload.waitingUntil &&
+        session.waiting_until &&
+        new Date(session.waiting_until).getTime() !== new Date(payload.waitingUntil).getTime()
+      ) {
+        return;
+      }
+
       // Resume from the node after the delay; resumeSession restores
       // variables from the session row and leaves {{message}} untouched
       // because incomingMessage is empty.
@@ -448,9 +487,6 @@ async function processJob(
           contactId: payload.contactId,
           conversationId: payload.conversationId,
           workspaceId: payload.workspaceId,
-          lateConversationId: payload.lateConversationId || undefined,
-          lateAccountId: payload.lateAccountId || undefined,
-          variables: payload.variables || undefined,
           incomingMessage: {},
         });
       } catch (err) {
@@ -544,36 +580,19 @@ async function processJob(
 
       if (recipient.status !== "pending") return;
 
-      // Get workspace API key
-      const broadcast = recipient.broadcasts as { workspace_id: string } | null;
-      if (!broadcast) return;
+      const broadcast = recipient.broadcasts as unknown as {
+        status: string;
+        message_content: { text?: string } | null;
+      } | null;
+      const contact = recipient.contacts as unknown as { display_name: string | null } | null;
 
-      const { data: workspace } = await supabase
-        .from("workspaces")
-        .select("late_api_key_encrypted")
-        .eq("id", broadcast.workspace_id)
-        .single();
-
-      if (!workspace?.late_api_key_encrypted) return;
-
-      const { createZernioClient } = await import("@/lib/zernio-client");
-      const zernio = createZernioClient(workspace.late_api_key_encrypted);
-
-      const channel = recipient.channels as { late_account_id: string } | null;
-      if (!channel) return;
-
-      // Get the conversation for this contact+channel (need late_conversation_id)
-      const { data: conv } = await supabase
+      const { data: conv, error: convError } = await supabase
         .from("conversations")
-        .select("late_conversation_id")
+        .select("id")
         .eq("contact_id", recipient.contact_id)
         .eq("channel_id", recipient.channel_id)
-        .single();
-
-      if (!conv?.late_conversation_id) return;
-
-      const broadcastData = recipient.broadcasts as { message_content: { text?: string } } | null;
-      const messageContent = broadcastData?.message_content;
+        .maybeSingle();
+      if (convError) throw new Error(`conversation could not be loaded: ${convError.message}`);
 
       // CAS to 'sending' before the API call so a crash between the send and
       // the 'sent' write cannot cause a re-send when the job is reclaimed
@@ -593,34 +612,37 @@ async function processJob(
       }
       if (!sendClaim || sendClaim.length === 0) return;
 
-      try {
-        await zernio.messages.sendInboxMessage({
-          path: { conversationId: conv.late_conversation_id },
-          body: { accountId: channel.late_account_id, message: messageContent?.text || "" },
-        });
-
-        await supabase
-          .from("broadcast_recipients")
-          .update({ status: "sent", sent_at: new Date().toISOString() })
-          .eq("id", payload.recipientId);
-
-        // Increment broadcast sent count
-        await supabase.rpc("increment_broadcast_sent", {
-          b_id: payload.broadcastId,
-        });
-      } catch (err) {
-        await supabase
-          .from("broadcast_recipients")
-          .update({
-            status: "failed",
-            error_message: err instanceof Error ? err.message : String(err),
-          })
-          .eq("id", payload.recipientId);
-
-        await supabase.rpc("increment_broadcast_failed", {
-          b_id: payload.broadcastId,
-        });
+      const text = interpolate(broadcast?.message_content?.text ?? "", {
+        name: contact?.display_name ?? "",
+        first_name: firstNameOf(contact?.display_name) ?? "",
+      });
+      let error: string | null = "The contact has no conversation on this channel";
+      if (broadcast?.status !== "sending") {
+        error = "The broadcast was stopped";
+      } else if (conv) {
+        try {
+          const result = await sendMessage(supabase, {
+            conversationId: conv.id,
+            content: { text },
+            kind: "unprompted",
+          });
+          error = result.status === "sent" ? null : result.error;
+        } catch (err) {
+          error = err instanceof Error ? err.message : String(err);
+        }
       }
+
+      await supabase
+        .from("broadcast_recipients")
+        .update(
+          error
+            ? { status: "failed", error_message: error }
+            : { status: "sent", sent_at: new Date().toISOString() }
+        )
+        .eq("id", payload.recipientId);
+      await supabase.rpc(error ? "increment_broadcast_failed" : "increment_broadcast_sent", {
+        b_id: payload.broadcastId,
+      });
 
       await settleBroadcastIfDone(supabase, payload.broadcastId);
       break;
