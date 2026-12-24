@@ -86,7 +86,7 @@ Final answers, all 422. ZernFlow shows the teammate the message and stops:
 | `IS_STUDIO` | The email or phone belongs to an existing studio |
 | `DO_NOT_CONTACT` | The email, phone or Instagram id is on the block list |
 
-`conversation.url` is always https on one fixed ZernFlow host. The CRM refuses any other. The host is still to be agreed.
+`conversation.url` is always https on one fixed ZernFlow host. That host is `zernflow-xi.vercel.app`, and the CRM refuses any other. `NEXT_PUBLIC_APP_URL` must be set to `https://zernflow-xi.vercel.app` in production, because the links are built from it.
 
 ### `CONVERSATION_SUMMARY`
 
@@ -110,7 +110,7 @@ ZernFlow waits three seconds. Without a clear answer it holds the message and as
 
 `ERASED`, on any request, ends the link and ZernFlow sends the CRM nothing more about that person. The CRM has no outgoing events, so ZernFlow learns of an erasure only from an answer.
 
-Still open, for the owner to decide: whether ZernFlow then also deletes its own copy (contact, messages, notes) by itself or a teammate does it. It does not delete anything today.
+ZernFlow does not delete its own copy (contact, messages, notes) automatically. Removing it is a separate, manual step.
 
 ## What the CRM side needs
 
