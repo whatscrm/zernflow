@@ -231,6 +231,17 @@ describe("sending a lead", () => {
     expect(db.rows("crm_links")).toHaveLength(0);
   });
 
+  it.each(["IS_STUDIO", "DO_NOT_CONTACT"])("shows the CRM's message and stops on %s", async (code) => {
+    crm = () => answer({ code, message: "Not accepted as a lead" }, 422);
+    await lead();
+    await drain();
+    makeDue();
+    await drain();
+    expect(requests).toHaveLength(1);
+    expect(outbox()[0]).toMatchObject({ status: "failed", last_error: "Not accepted as a lead" });
+    expect(db.rows("crm_links")).toHaveLength(0);
+  });
+
   it("sends contacts of other platforms nowhere", async () => {
     db.rows("conversations")[0].platform = "facebook";
     expect((await lead()).queued).toBe(false);

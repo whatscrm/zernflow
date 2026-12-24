@@ -6,7 +6,7 @@ ZernFlow's side is built and off. It stays off until all three settings below ar
 
 ## Rules both sides keep
 
-- A lead is a prospective studio that a teammate sent, or that completed a flow containing **Send to CRM**. Nobody else is sent. Guests and existing studios stay out.
+- A lead is a prospective studio that a teammate sent, or that completed a flow containing **Send to CRM**. Nobody else is sent, and guests stay out. Existing studios are refused by the CRM when the email or phone matches one; a matching handle alone is only a possible match for a person to confirm.
 - ZernFlow has no pipelines, lead owners or follow-up dates. The CRM has no message texts, only one summary per conversation.
 - STOP on Instagram ends Instagram automation and marketing. It is a channel opt-out, not do-not-contact.
 - ZernFlow never reads or writes the CRM's database, and never uses an admin's login.
@@ -71,17 +71,28 @@ Match on `accountRef` + `senderId` only, in a unique record that points to the l
 `source.kind` is `TEAMMATE` or `FLOW`. `name` is never empty: it falls back to the handle. `email`, `phone` and `country` are as the person typed them, so the CRM normalises them and drops what is not valid instead of refusing the lead. `direction` is null when ZernFlow can't tell who started.
 
 - Known identity: update empty fields only, never overwrite what an admin entered.
-- New identity: create the lead, even if email, phone or handle match another one. Flag those for an admin instead of merging. If the CRM's own rules forbid two leads with one email or phone, link the identity to the existing lead.
+- New identity: create the lead, even if email, phone or handle match another one. Flag those for an admin instead of merging. An email or phone that is already in use is left off the new lead, because it is only what somebody typed in a chat. That is still a 200 with `created: true`, plus an entry in `warnings`.
 - Log the conversation as below. The CRM chooses pipeline, stage and owner.
+- `teammateEmail` is matched to an admin account to record who sent the lead. If it matches nobody, or `kind` is `FLOW`, the lead goes to a default owner set in the CRM. That is not an error.
 
-`200 { "leadId": "...", "leadUrl": "https://..." | null, "created": true }`
-`422 { "code": "ERASED" }` if the person asked for erasure. ZernFlow then shows that and stops.
+`200 { "leadId": "...", "leadUrl": "https://..." | null, "created": true, "warnings": ["EMAIL_IN_USE"] }`
+`warnings` is optional and never says whose it is. ZernFlow does not need it; the CRM flags the possible match for an admin.
+
+Final answers, all 422. ZernFlow shows the teammate the message and stops:
+
+| Code | Meaning |
+|---|---|
+| `ERASED` | The person asked for erasure |
+| `IS_STUDIO` | The email or phone belongs to an existing studio |
+| `DO_NOT_CONTACT` | The email, phone or Instagram id is on the block list |
+
+`conversation.url` is always https on one fixed ZernFlow host. The CRM refuses any other. The host is still to be agreed.
 
 ### `CONVERSATION_SUMMARY`
 
 `{ v, type, requestId, identity, conversation }`. Sent when a linked chat has been quiet for six hours after new messages.
 
-One interaction row per `conversation.ref`: create it, or replace its text. Type `INSTAGRAM`, `system: true` so that it stays out of admins' KPIs, plus the direction. `200 {}`. `422 { "code": "NOT_LINKED" }` or `ERASED` ends it.
+One interaction row per `conversation.ref`: create it, or replace its text. Type `INSTAGRAM`, `system: true`, plus the direction. The CRM leaves these rows out of admins' KPIs itself, as `system: true` alone does not. `200 {}`. `422 { "code": "NOT_LINKED" }` or `ERASED` ends it.
 
 ### `MARKETING_PREFERENCE`
 
@@ -94,6 +105,12 @@ One interaction row per `conversation.ref`: create it, or replace its text. Type
 `200 { "allowed": true }` or `200 { "allowed": false, "reason": "DO_NOT_CONTACT" | "ERASED" }`. An unknown person is allowed.
 
 ZernFlow waits three seconds. Without a clear answer it holds the message and asks again later; if the 24-hour window closes meanwhile, the message is dropped. Answers to someone who just wrote, and messages typed by a teammate, are not checked.
+
+## Erasure
+
+`ERASED`, on any request, ends the link and ZernFlow sends the CRM nothing more about that person. The CRM has no outgoing events, so ZernFlow learns of an erasure only from an answer.
+
+Still open, for the owner to decide: whether ZernFlow then also deletes its own copy (contact, messages, notes) by itself or a teammate does it. It does not delete anything today.
 
 ## What the CRM side needs
 
