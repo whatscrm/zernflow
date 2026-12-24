@@ -23,6 +23,7 @@ import { isAutomationPaused } from "@/lib/automation-state";
 import { firstNameOf } from "@/lib/flow-engine/variables";
 import { platformLabel } from "@/lib/platforms";
 import { PlatformIcon } from "@/components/platform-icon";
+import { DirectChatActions } from "@/components/inbox/direct-chat-actions";
 import type {
   Conversation,
   ConversationRow,
@@ -220,18 +221,22 @@ function combineMessages(history: Message[], sent: Message[]): Message[] {
   );
 }
 
-function windowNotice(conversation: Conversation, now: number): string | null {
+/** Why a message can't be sent from here right now, or null if it can. */
+function blockedNotice(
+  conversation: Conversation,
+  lastInbound: string | null,
+  now: number
+): string | null {
   if (!conversation.late_conversation_id) {
-    return "This contact has only commented so far. You can write to them once they send a direct message.";
+    return "This contact has only commented so far. You can write to them from here once they send a direct message.";
   }
   if (!now || !WINDOWED_PLATFORMS.includes(conversation.platform)) return null;
-  const last = conversation.last_inbound_at;
-  if (!last || now - Date.parse(last) < DAY_MS) return null;
+  if (!lastInbound || now - Date.parse(lastInbound) < DAY_MS) return null;
   return `The 24-hour reply window is closed: this contact last wrote ${new Date(
-    last
+    lastInbound
   ).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}. ${platformLabel(
     conversation.platform
-  )} may refuse messages until they write again.`;
+  )} does not accept messages from here until they write again.`;
 }
 
 export function MessageThread({
@@ -267,8 +272,17 @@ export function MessageThread({
 
   const messages = useMemo(() => combineMessages(history ?? [], sent), [history, sent]);
   const paused = isAutomationPaused(conversation, now);
-  const notice = windowNotice(conversation, now);
-  const canSend = !!conversation.late_conversation_id;
+  // The loaded chat may know of a message whose notification never arrived.
+  const lastInbound =
+    [
+      conversation.last_inbound_at,
+      history?.findLast((m) => m.direction === "inbound")?.created_at ?? null,
+    ]
+      .filter((t) => t !== null)
+      .sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null;
+  const notice = blockedNotice(conversation, lastInbound, now);
+  const canSend = !notice;
+  const optedOut = conversation.contacts?.is_subscribed === false;
 
   const setInput = useCallback(
     (text: string) => {
@@ -654,7 +668,13 @@ export function MessageThread({
           {notice && (
             <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-900/20 dark:text-amber-300">
               <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              {notice}
+              <div className="min-w-0 flex-1">
+                <p>{notice}</p>
+                {optedOut && (
+                  <p className="mt-1 font-medium">This contact opted out of marketing messages.</p>
+                )}
+                <DirectChatActions contactId={conversation.contact_id} text={input} />
+              </div>
             </div>
           )}
           {actionError && (
@@ -678,7 +698,7 @@ export function MessageThread({
             </button>
             <button
               onClick={suggestReply}
-              disabled={suggesting || !canSend}
+              disabled={suggesting || !conversation.late_conversation_id}
               title="Drafts a reply for you to edit. Nothing is sent."
               className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50"
             >
@@ -720,11 +740,13 @@ export function MessageThread({
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  // Without sending, Enter is just a new line
+                  if (!canSend) return;
                   e.preventDefault();
                   handleSend();
                 }
               }}
-              placeholder="Type a message..."
+              placeholder={canSend ? "Type a message..." : "Write the message to take along..."}
               rows={1}
               className="w-full flex-1 resize-none rounded-lg border border-input bg-background px-4 py-2.5 text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
               style={{ maxHeight: 150 }}
@@ -733,6 +755,7 @@ export function MessageThread({
               onClick={handleSend}
               disabled={!input.trim() || sending || !canSend}
               aria-label="Send message"
+              title={canSend ? undefined : "Cannot be sent from here"}
               className={cn(
                 "flex h-10 w-10 items-center justify-center rounded-lg transition-colors",
                 input.trim() && !sending && canSend
