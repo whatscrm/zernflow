@@ -13,6 +13,7 @@ type Enrollment = Database["public"]["Tables"]["sequence_enrollments"]["Row"] & 
 const STALE_CLAIM_MS = 5 * 60_000;
 /** Try again later while a teammate is talking to the contact. */
 const PAUSED_RETRY_MS = 3_600_000;
+const CRM_RETRY_MS = 5 * 60_000;
 const BATCH = 50;
 
 /** Sends every sequence step that is due. */
@@ -104,10 +105,14 @@ async function runStep(supabase: Client, enrollment: Enrollment) {
       kind: "unprompted",
     });
     if (result.status === "refused") {
-      const temporary = result.reason === "paused" || result.reason === "automation_off";
+      const retryMs = {
+        paused: PAUSED_RETRY_MS,
+        automation_off: PAUSED_RETRY_MS,
+        crm_unavailable: CRM_RETRY_MS,
+      }[result.reason as string];
       return update(
-        temporary
-          ? { next_step_at: new Date(Date.now() + PAUSED_RETRY_MS).toISOString() }
+        retryMs
+          ? { next_step_at: new Date(Date.now() + retryMs).toISOString() }
           : { status: "cancelled" }
       );
     }

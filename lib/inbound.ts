@@ -9,6 +9,7 @@ import { isAutomationPaused } from "@/lib/automation-state";
 import { pauseForHumanReply, requestHuman, stopActiveSessions } from "@/lib/conversation-control";
 import { loadHistory } from "@/lib/conversation-history";
 import { upsertContactForSender } from "@/lib/inbox-sync";
+import { reportPreference } from "@/lib/crm";
 import { messagePreview } from "@/lib/message-preview";
 
 type Client = SupabaseClient<Database>;
@@ -121,6 +122,11 @@ async function runAutomation(
         .eq("contact_id", contactId)
         .eq("status", "active");
     }
+    await reportPreference(supabase, {
+      workspaceId: channel.workspace_id,
+      contactId,
+      optedOut: control === "unsubscribe",
+    });
     return "keyword";
   }
 

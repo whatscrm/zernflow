@@ -10,6 +10,7 @@ import {
   Globe,
   ArrowRightLeft,
   UserCheck,
+  UserPlus,
   Bell,
   Shuffle,
   Hourglass,
@@ -144,6 +145,13 @@ const categories: PaletteCategory[] = [
         label: "Human Takeover",
         icon: UserCheck,
         actionType: "humanTakeover",
+      },
+      {
+        type: "action",
+        nodeType: "sendToCrm",
+        label: "Send to CRM",
+        icon: UserPlus,
+        actionType: "sendToCrm",
       },
       {
         type: "action",

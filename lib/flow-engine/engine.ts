@@ -1,3 +1,4 @@
+import { queueLead, reportPreference } from "@/lib/crm";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database, Json } from "@/lib/types/database";
 import type {
@@ -15,6 +16,7 @@ import type {
   GoToFlowNodeData,
   HttpRequestNodeData,
   HumanTakeoverNodeData,
+  SendToCrmNodeData,
   MessageItem,
   PrivateReplyNodeData,
   SendMessageNodeData,
@@ -609,17 +611,39 @@ async function executeNode(run: Run, node: FlowNode): Promise<NodeOutcome> {
       return "stop";
     }
     case "subscribe":
+    case "unsubscribe": {
+      const subscribed = node.type === "subscribe";
       await run.supabase
         .from("contacts")
-        .update({ is_subscribed: true })
+        .update({ is_subscribed: subscribed })
         .eq("id", run.context.contactId);
+      await reportPreference(run.supabase, {
+        workspaceId: run.context.workspaceId,
+        contactId: run.context.contactId,
+        optedOut: !subscribed,
+      });
       return;
-    case "unsubscribe":
-      await run.supabase
-        .from("contacts")
-        .update({ is_subscribed: false })
-        .eq("id", run.context.contactId);
+    }
+    case "sendToCrm": {
+      // The customer's chat goes on whatever happens here.
+      try {
+        const { data: flow } = await run.supabase
+          .from("flows")
+          .select("name")
+          .eq("id", run.graph.flowId)
+          .maybeSingle();
+        const outcome = await queueLead(run.supabase, {
+          workspaceId: run.context.workspaceId,
+          conversationId: run.context.conversationId,
+          source: { kind: "FLOW", teammateEmail: null, flowName: flow?.name ?? null },
+          note: interpolate((node.data as SendToCrmNodeData).note ?? "", run.variables),
+        });
+        if (!outcome.queued) console.warn(`Not sent to the CRM: ${outcome.reason}`);
+      } catch (err) {
+        console.error("Not sent to the CRM:", err);
+      }
       return;
+    }
     case "commentReply": {
       const comment = commentOf(run);
       if (!comment) return;

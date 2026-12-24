@@ -58,7 +58,7 @@ Create a free project at [supabase.com](https://supabase.com). Then run the SQL 
 # Run every numbered file in supabase/migrations/ in order, 00001 upwards.
 # Skipping later ones leaves features broken: 00016, for example, is what
 # lets a WhatsApp channel be stored at all. Upgrading an existing install?
-# Run only the files you have not run yet (00017 is the latest).
+# Run only the files you have not run yet (00018 is the latest).
 ```
 
 3. **Configure environment**
@@ -144,6 +144,12 @@ Recv.  Engine     Chat           Processor
 | Comment Reply | Public reply to comments |
 | Private Reply | Instagram comment-to-DM |
 
+## Working as a Team, and With a CRM
+
+- **Assign a chat** to a teammate at the top of the conversation, and use **My chats** in the inbox to see your own.
+- **Team notes** beside a chat are for your team only.
+- **Send to CRM**, as a button beside a chat and as a flow step, hands a contact to your CRM as a lead. It is off until you set `CRM_ROUTE_URL`, `CRM_ROUTE_KEY` and `CRM_WORKSPACE_ID`, and your CRM needs a route that follows [docs/crm-connection.md](docs/crm-connection.md). While connected, broadcasts, sequences and delayed steps ask the CRM first and wait if it does not answer. The scheduler has to be running.
+
 ## When the Bot Replies, and When It Doesn't
 
 - Nothing is sent unless a **published** flow matches. Saving a draft changes nothing for customers.
@@ -180,7 +186,7 @@ zernflow/
 │   ├── actions/             # Server actions (team, sequences, workspace)
 │   └── types/               # TypeScript types
 └── supabase/
-    └── migrations/          # SQL schema + RLS policies (00001-00017)
+    └── migrations/          # SQL schema + RLS policies (00001-00018)
 ```
 
 ## Contributing

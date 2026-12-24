@@ -34,7 +34,8 @@ export type NodeData =
   | PrivateReplyNodeData
   | AiResponseNodeData
   | EnrollSequenceNodeData
-  | AskQuestionNodeData;
+  | AskQuestionNodeData
+  | SendToCrmNodeData;
 
 export interface TriggerNodeData {
   triggerType: string;
@@ -121,6 +122,11 @@ export interface GoToFlowNodeData {
 
 export interface HumanTakeoverNodeData {
   message?: string;
+}
+
+export interface SendToCrmNodeData {
+  /** What the sales team should know. Supports {{variables}}. */
+  note?: string;
 }
 
 export interface ABSplitNodeData {

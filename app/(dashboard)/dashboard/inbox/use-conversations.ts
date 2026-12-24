@@ -21,6 +21,7 @@ function mergeRows(current: Conversation[], incoming: Conversation[]): Conversat
 
 async function fetchPage(
   workspaceId: string,
+  userId: string,
   filter: InboxFilter,
   after: Conversation | null
 ): Promise<Conversation[]> {
@@ -35,6 +36,8 @@ async function fetchPage(
 
   if (filter.status !== "all") query = query.eq("status", filter.status);
   if (filter.attention === "needs_human") query = query.eq("needs_human", true);
+  if (filter.assignee === "me") query = query.eq("assigned_to", userId);
+  if (filter.assignee === "nobody") query = query.is("assigned_to", null);
   if (filter.attention === "paused") {
     query = query
       .eq("is_automation_paused", true)
@@ -76,11 +79,13 @@ async function fetchPage(
 
 export function useConversations({
   workspaceId,
+  userId,
   firstPage,
   linkedConversation,
   now,
 }: {
   workspaceId: string;
+  userId: string;
   firstPage: Conversation[];
   linkedConversation: Conversation | null;
   now: number;
@@ -103,7 +108,7 @@ export function useConversations({
       setLoading(true);
       setError(null);
       try {
-        const page = await fetchPage(workspaceId, nextFilter, after);
+        const page = await fetchPage(workspaceId, userId, nextFilter, after);
         if (request !== requestRef.current) return; // The filter changed meanwhile
         setRows((prev) => mergeRows(prev, page));
         setCursor(page.at(-1) ?? after);
@@ -116,7 +121,7 @@ export function useConversations({
         if (request === requestRef.current) setLoading(false);
       }
     },
-    [workspaceId]
+    [workspaceId, userId]
   );
 
   const setFilter = useCallback(
@@ -197,8 +202,8 @@ export function useConversations({
   }, [workspaceId, patchRow, reload]);
 
   const visible = useMemo(
-    () => rows.filter((c) => matchesFilter(c, filter, now)),
-    [rows, filter, now]
+    () => rows.filter((c) => matchesFilter(c, filter, now, userId)),
+    [rows, filter, now, userId]
   );
 
   return {

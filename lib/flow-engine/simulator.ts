@@ -626,6 +626,12 @@ function runNode(graph: Graph, sim: Simulation, node: FlowNode): Outcome {
         detail: interpolate(str("message"), sim.variables) || "Automation is paused for this chat.",
       });
       return handOver(sim);
+    case "sendToCrm":
+      return void event(sim, "Sends the contact to the CRM", {
+        nodeId,
+        simulated: true,
+        detail: interpolate(str("note"), sim.variables) || undefined,
+      });
     case "subscribe":
     case "unsubscribe":
       sim.person.isSubscribed = node.type === "subscribe";

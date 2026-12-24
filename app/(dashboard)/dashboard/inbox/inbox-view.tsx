@@ -6,7 +6,7 @@ import { MessageSquare, RefreshCw, User } from "lucide-react";
 import { ConversationList } from "@/components/inbox/conversation-list";
 import { MessageThread } from "@/components/inbox/message-thread";
 import { ContactPanel } from "@/components/inbox/contact-panel";
-import type { Conversation, SavedReply } from "@/components/inbox/shared";
+import type { Conversation, SavedReply, Teammate } from "@/components/inbox/shared";
 import { useNow } from "@/components/inbox/use-now";
 import { createClient } from "@/lib/supabase/client";
 import { cn } from "@/lib/utils";
@@ -18,6 +18,8 @@ export function InboxView({
   hasConversations,
   workspaceId,
   savedReplies,
+  userId,
+  team,
 }: {
   firstPage: Conversation[];
   /** Opened from a link such as the contact page's. */
@@ -25,10 +27,12 @@ export function InboxView({
   hasConversations: boolean;
   workspaceId: string;
   savedReplies: SavedReply[];
+  userId: string;
+  team: Teammate[];
 }) {
   const router = useRouter();
   const now = useNow();
-  const inbox = useConversations({ workspaceId, firstPage, linkedConversation, now });
+  const inbox = useConversations({ workspaceId, userId, firstPage, linkedConversation, now });
   const { rows, patchRow } = inbox;
   const [selectedId, setSelectedId] = useState<string | null>(linkedConversation?.id ?? null);
   const [showContactPanel, setShowContactPanel] = useState(true);
@@ -94,6 +98,7 @@ export function InboxView({
           error={inbox.error}
           hasMore={inbox.hasMore}
           onLoadMore={inbox.loadMore}
+          team={team}
         />
       </div>
 
@@ -144,6 +149,7 @@ export function InboxView({
               savedReplies={savedReplies}
               drafts={drafts}
               now={now}
+              team={team}
               onChange={(change) => patchRow(selected.id, change)}
             />
           ) : (
@@ -163,7 +169,11 @@ export function InboxView({
       {/* Right panel: Contact info */}
       {showContactPanel && selected?.contact_id && (
         <ContactPanel
+          key={selected.id}
           contactId={selected.contact_id}
+          conversationId={selected.id}
+          userId={userId}
+          team={team}
           workspaceId={workspaceId}
           onClose={() => setShowContactPanel(false)}
         />

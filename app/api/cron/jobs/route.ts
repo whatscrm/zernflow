@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { createServiceClient } from "@/lib/supabase/server";
 import { FlowLoadError, resumeSession } from "@/lib/flow-engine/engine";
 import type { Json } from "@/lib/types/database";
-import { sendMessage } from "@/lib/outbound";
+import { isWaitingForCrm, sendMessage } from "@/lib/outbound";
+import { processCrmOutbox } from "@/lib/crm";
 import { startDueBroadcasts } from "@/lib/broadcasts";
 import { processSequenceSteps } from "@/lib/sequence-processor";
 import { interpolate, firstNameOf } from "@/lib/flow-engine/variables";
@@ -29,6 +30,10 @@ class SessionCancelError extends Error {}
 // ago. The two are indistinguishable right now, and cancelling would kill a
 // live run, so the job is requeued past the window and the next look decides.
 class SessionRecheckError extends Error {}
+
+// Thrown before anything was sent when the CRM can't say whether the person may
+// be contacted. Not a failure: the job waits without using up an attempt.
+class CrmHoldError extends Error {}
 
 // An invocation that has not written anything for this long is provably dead:
 // used both to reclaim stale job claims and to age flow_sessions.updated_at.
@@ -183,7 +188,7 @@ export async function GET(request: NextRequest) {
       } catch (err) {
         const errorMessage = err instanceof Error ? err.message : String(err);
 
-        if (err instanceof SessionRecheckError) {
+        if (err instanceof SessionRecheckError || err instanceof CrmHoldError) {
           // Requeue past the recency window and undo the claim's attempts bump:
           // a recheck is not a failure, and letting rechecks exhaust attempts
           // would route a possibly-live session into the terminal cancel below.
@@ -217,7 +222,13 @@ export async function GET(request: NextRequest) {
   }
 
   const sequences = await processSequenceSteps(supabase, deadline + 10_000);
-  return NextResponse.json({ processed, failed, total, sequences });
+  let crm = { delivered: 0 };
+  try {
+    crm = await processCrmOutbox(supabase, Date.now() + 5_000);
+  } catch (err) {
+    console.error("CRM delivery failed:", err);
+  }
+  return NextResponse.json({ processed, failed, total, sequences, crm });
 }
 
 // Marks a job out of retries as failed. A failed resume_flow job would leave
@@ -476,6 +487,10 @@ async function processJob(
         return;
       }
 
+      if (await isWaitingForCrm(supabase, payload.conversationId)) {
+        throw new CrmHoldError("waiting for the CRM");
+      }
+
       // Resume from the node after the delay; resumeSession restores
       // variables from the session row and leaves {{message}} untouched
       // because incomingMessage is empty.
@@ -626,8 +641,17 @@ async function processJob(
             content: { text },
             kind: "unprompted",
           });
+          if (result.status === "refused" && result.reason === "crm_unavailable") {
+            const { error: releaseError } = await supabase
+              .from("broadcast_recipients")
+              .update({ status: "pending" })
+              .eq("id", payload.recipientId)
+              .eq("status", "sending");
+            if (!releaseError) throw new CrmHoldError("waiting for the CRM");
+          }
           error = result.status === "sent" ? null : result.error;
         } catch (err) {
+          if (err instanceof CrmHoldError) throw err;
           error = err instanceof Error ? err.message : String(err);
         }
       }

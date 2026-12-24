@@ -7,7 +7,7 @@ import type { Database } from "@/lib/types/database";
 type Update = Database["public"]["Tables"]["conversations"]["Update"];
 
 /**
- * PATCH { automation?: "pause" | "resume", hours?, needsHuman?: false }
+ * PATCH { automation?: "pause" | "resume", hours?, needsHuman?: false, assignedTo?: userId | null }
  *
  * Pausing without hours lasts until someone resumes it.
  */
@@ -35,6 +35,18 @@ export async function PATCH(
   if (body.needsHuman === false) {
     update.needs_human = false;
     update.handoff_note = null;
+  }
+  if (body.assignedTo === null) {
+    update.assigned_to = null;
+  } else if (typeof body.assignedTo === "string") {
+    const { data: member } = await ctx.supabase
+      .from("workspace_members")
+      .select("user_id")
+      .eq("workspace_id", ctx.workspace.id)
+      .eq("user_id", body.assignedTo)
+      .maybeSingle();
+    if (!member) return apiError("That person is not on this team");
+    update.assigned_to = body.assignedTo;
   }
   if (Object.keys(update).length === 0) return apiError("Nothing to change");
 

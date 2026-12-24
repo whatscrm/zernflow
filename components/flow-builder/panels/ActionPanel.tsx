@@ -29,6 +29,7 @@ interface ActionPanelData {
   flowId?: string;
   returnAfter?: boolean;
   message?: string;
+  note?: string;
   text?: string;
   imageUrl?: string;
   timeout?: number;
@@ -83,6 +84,8 @@ export function ActionPanel({
       );
     case "humanTakeover":
       return <HumanTakeoverConfig {...props} />;
+    case "sendToCrm":
+      return <SendToCrmConfig {...props} />;
     case "commentReply":
     case "privateReply":
       return <CommentReplyConfig {...props} isPrivate={actionType === "privateReply"} />;
@@ -542,6 +545,25 @@ function HumanTakeoverConfig({ data, onChange, variables }: SubPanelProps) {
           onChange={(message) => onChange({ ...data, message })}
           variables={variables}
           placeholder="Add context for the agent..."
+        />
+      </Field>
+    </div>
+  );
+}
+
+function SendToCrmConfig({ data, onChange, variables }: SubPanelProps) {
+  return (
+    <div className="space-y-4">
+      <InfoBox title="Send this contact to the CRM as a lead">
+        Use it at the end of a flow that shows this is a prospective studio, not a guest or an
+        existing customer. Nothing is sent while the CRM is not connected.
+      </InfoBox>
+      <Field label="Note for sales (optional)">
+        <VariableTextarea
+          value={data.note || ""}
+          onChange={(note) => onChange({ ...data, note })}
+          variables={variables}
+          placeholder="Interested in {{answer}}"
         />
       </Field>
     </div>

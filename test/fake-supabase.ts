@@ -26,6 +26,13 @@ const DEFAULTS: Record<string, () => Row> = {
   contacts: () => ({ is_subscribed: true }),
   messages: () => ({ platform_message_id: null, attachments: null }),
   scheduled_jobs: () => ({ status: "pending", attempts: 0 }),
+  crm_outbox: () => ({
+    status: "pending",
+    attempts: 0,
+    next_attempt_at: new Date().toISOString(),
+    last_error: null,
+  }),
+  crm_links: () => ({ summarized_at: new Date().toISOString() }),
   sequence_enrollments: () => ({ status: "active", current_step_index: 0, claimed_at: null }),
 };
 
@@ -52,6 +59,12 @@ const PARENTS: Record<string, Record<string, [string, string]>> = {
     workspaces: ["workspace_id", "workspaces"],
   },
   sequence_enrollments: { sequences: ["sequence_id", "sequences"] },
+  crm_links: { conversations: ["conversation_id", "conversations"] },
+  broadcast_recipients: {
+    contacts: ["contact_id", "contacts"],
+    channels: ["channel_id", "channels"],
+    broadcasts: ["broadcast_id", "broadcasts"],
+  },
 };
 const CHILDREN: Record<string, string[]> = { contacts: ["contact_tags", "contact_custom_fields"] };
 
@@ -64,6 +77,19 @@ const contains = (a: any, b: any): boolean =>
   b && typeof b === "object"
     ? !!a && Object.entries(b).every(([k, v]) => contains(a[k], v))
     : a === b;
+
+/** Splits at commas that are not inside brackets. */
+const splitTopLevel = (expression: string): string[] => {
+  const parts = [""];
+  let depth = 0;
+  for (const char of expression) {
+    if (char === "(") depth++;
+    if (char === ")") depth--;
+    if (char === "," && depth === 0) parts.push("");
+    else parts[parts.length - 1] += char;
+  }
+  return parts;
+};
 
 export class FakeDb {
   tables: Record<string, Row[]> = {};
@@ -158,14 +184,20 @@ class Query implements PromiseLike<any> {
   lt = (c: string, v: any) => this.where(c, (x) => x != null && cmp(x, v) < 0);
   contains = (c: string, v: any) => this.where(c, (x) => contains(x, v));
   or(expression: string) {
-    const parts = expression.split(",").map((part): Test => {
+    const parse = (part: string): Test => {
+      const group = part.match(/^(and|or)\((.*)\)$/);
+      if (group) {
+        const inner = splitTopLevel(group[2]).map(parse);
+        return (r) => (group[1] === "and" ? inner.every((t) => t(r)) : inner.some((t) => t(r)));
+      }
       const [column, op, ...rest] = part.split(".");
       const value = rest.join(".");
       if (op === "is") return (r) => String(r[column] ?? null) === value;
       if (op === "eq") return (r) => String(r[column]) === value;
       if (op === "lt") return (r) => r[column] != null && cmp(r[column], value) < 0;
       throw new Error(`fake supabase: unsupported filter ${part}`);
-    });
+    };
+    const parts = splitTopLevel(expression).map(parse);
     this.tests.push((row) => parts.some((p) => p(row)));
     return this;
   }
@@ -202,6 +234,19 @@ class Query implements PromiseLike<any> {
           ? options.onConflict.split(",")
           : (UNIQUE[this.table] ?? ["id"]);
       for (const value of Array.isArray(values) ? values : [values]) {
+        // The partial index that keeps one waiting lead or summary per chat
+        if (
+          this.table === "crm_outbox" &&
+          value.type !== "MARKETING_PREFERENCE" &&
+          rows.some(
+            (r) =>
+              r.status === "pending" &&
+              r.type === value.type &&
+              r.conversation_id === value.conversation_id
+          )
+        ) {
+          return { data: null, error: { code: "23505", message: "dup" } };
+        }
         const existing = rows.find((r) =>
           key.every((k: string) => value[k] !== undefined && r[k] === value[k])
         );

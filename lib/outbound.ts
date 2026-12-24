@@ -12,6 +12,7 @@ import { createZernioClient, type Zernio } from "@/lib/zernio-client";
 import { adaptMessage } from "@/lib/flow-engine/platform-adapter";
 import { isAutomationPaused } from "@/lib/automation-state";
 import { messagePreview } from "@/lib/message-preview";
+import { checkContact } from "@/lib/crm";
 import type { MessageItem } from "@/lib/flow-engine/types";
 
 export type SendRefusal =
@@ -22,7 +23,9 @@ export type SendRefusal =
   | "channel_inactive"
   | "not_configured"
   | "no_conversation"
-  | "empty_message";
+  | "empty_message"
+  | "crm_blocked"
+  | "crm_unavailable";
 
 export type SendResult =
   | { status: "sent"; messageId: string | null }
@@ -38,6 +41,8 @@ export const REFUSAL_TEXT: Record<SendRefusal, string> = {
   not_configured: "No Zernio API key is configured",
   no_conversation: "The contact has not started a conversation yet",
   empty_message: "The message is empty",
+  crm_blocked: "The CRM says not to contact this person",
+  crm_unavailable: "The CRM could not be asked whether this person may be contacted",
 };
 
 export interface SendRequest {
@@ -150,6 +155,13 @@ async function resolveTarget(
     if (WINDOWED.includes(platform) && !windowOpen) return { refusal: "outside_window" };
   }
 
+  // Last, so the CRM is only asked about messages that would really go out.
+  if (request.kind === "unprompted") {
+    const verdict = await checkContact(supabase, conversation.workspace_id, conversation.id);
+    if (verdict === "blocked") return { refusal: "crm_blocked" };
+    if (verdict === "unavailable") return { refusal: "crm_unavailable" };
+  }
+
   return {
     workspaceId: conversation.workspace_id,
     contactId: conversation.contact_id,
@@ -158,6 +170,19 @@ async function resolveTarget(
     apiKey: workspace.late_api_key_encrypted,
     conversationId: conversation.late_conversation_id,
   };
+}
+
+/**
+ * Whether a later message has to wait because the CRM can't be asked. Once the
+ * 24-hour window closes this turns false: there is nothing left to wait for.
+ */
+export async function isWaitingForCrm(supabase: SupabaseClient<Database>, conversationId: string) {
+  const target = await resolveTarget(supabase, {
+    conversationId,
+    content: {},
+    kind: "unprompted",
+  });
+  return "refusal" in target && target.refusal === "crm_unavailable";
 }
 
 type SendBody = NonNullable<Parameters<Zernio["messages"]["sendInboxMessage"]>[0]["body"]>;

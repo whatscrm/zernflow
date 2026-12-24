@@ -12,6 +12,8 @@ import {
 import { createClient } from "@/lib/supabase/client";
 import { cn } from "@/lib/utils";
 import { PlatformIcon } from "@/components/platform-icon";
+import { CrmSection, NotesSection } from "@/components/inbox/team-sections";
+import type { Teammate } from "@/components/inbox/shared";
 import type { Database, Platform } from "@/lib/types/database";
 
 type Contact = Database["public"]["Tables"]["contacts"]["Row"];
@@ -44,10 +46,16 @@ function formatDate(dateStr: string | null): string {
 
 export function ContactPanel({
   contactId,
+  conversationId,
   workspaceId,
+  userId,
+  team,
   onClose,
 }: {
   contactId: string | null;
+  conversationId: string;
+  userId: string;
+  team: Teammate[];
   workspaceId: string;
   onClose: () => void;
 }) {
@@ -172,6 +180,14 @@ export function ContactPanel({
               {details.contact.is_subscribed ? "Subscribed" : "Unsubscribed"}
             </span>
           </div>
+
+          <CrmSection conversationId={conversationId} />
+          <NotesSection
+            conversationId={conversationId}
+            workspaceId={workspaceId}
+            userId={userId}
+            team={team}
+          />
 
           {/* Details */}
           <div className="space-y-4 p-4">

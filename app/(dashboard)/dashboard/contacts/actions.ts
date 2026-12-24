@@ -1,6 +1,8 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { reportPreference } from "@/lib/crm";
+import { createServiceClient } from "@/lib/supabase/server";
 import { getWorkspace } from "@/lib/workspace";
 import {
   eachContactPage,
@@ -82,6 +84,11 @@ export async function setContactSubscribed(contactId: string, subscribed: boolea
     .select("id");
   if (error) return { error: error.message };
   if (!data.length) return { error: "Contact not found" };
+  await reportPreference(await createServiceClient(), {
+    workspaceId: workspace.id,
+    contactId,
+    optedOut: !subscribed,
+  });
 
   revalidatePath(`/dashboard/contacts/${contactId}`);
   revalidatePath("/dashboard/contacts");

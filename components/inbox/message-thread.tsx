@@ -28,6 +28,7 @@ import type {
   ConversationRow,
   Message,
   SavedReply,
+  Teammate,
 } from "@/components/inbox/shared";
 
 const DAY_MS = 24 * 3_600_000;
@@ -238,6 +239,7 @@ export function MessageThread({
   savedReplies,
   drafts,
   now,
+  team,
   onChange,
 }: {
   conversation: Conversation;
@@ -245,6 +247,7 @@ export function MessageThread({
   /** Unsent text by conversation id. */
   drafts: Map<string, string>;
   now: number;
+  team: Teammate[];
   onChange: (change: Partial<ConversationRow>) => void;
 }) {
   const conversationId = conversation.id;
@@ -256,7 +259,7 @@ export function MessageThread({
   const [suggesting, setSuggesting] = useState(false);
   const [showReplies, setShowReplies] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [automationUpdating, setAutomationUpdating] = useState(false);
+  const [updating, setUpdating] = useState(false);
   const [statusUpdating, setStatusUpdating] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -333,12 +336,13 @@ export function MessageThread({
     setStatusUpdating(null);
   }
 
-  async function updateAutomation(body: {
+  async function updateConversation(body: {
     automation?: "pause" | "resume";
     hours?: number;
     needsHuman?: false;
+    assignedTo?: string | null;
   }) {
-    setAutomationUpdating(true);
+    setUpdating(true);
     setActionError(null);
     try {
       const res = await fetch(`/api/v1/conversations/${conversationId}`, {
@@ -352,7 +356,7 @@ export function MessageThread({
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Update failed");
     } finally {
-      setAutomationUpdating(false);
+      setUpdating(false);
     }
   }
 
@@ -473,6 +477,23 @@ export function MessageThread({
         </div>
 
         <div className="flex items-center gap-2">
+          <select
+            value={conversation.assigned_to ?? ""}
+            onChange={(e) => updateConversation({ assignedTo: e.target.value || null })}
+            disabled={updating}
+            aria-label="Assigned to"
+            className="max-w-40 rounded-md border border-input bg-background px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50"
+          >
+            <option value="">Not assigned</option>
+            {conversation.assigned_to && !team.some((t) => t.id === conversation.assigned_to) && (
+              <option value={conversation.assigned_to}>Former teammate</option>
+            )}
+            {team.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.name}
+              </option>
+            ))}
+          </select>
           <span
             className={cn(
               "rounded-full px-2 py-0.5 text-[10px] font-medium capitalize",
@@ -538,8 +559,8 @@ export function MessageThread({
                 : "until you resume it"}
             </span>
             <button
-              onClick={() => updateAutomation({ automation: "resume" })}
-              disabled={automationUpdating}
+              onClick={() => updateConversation({ automation: "resume" })}
+              disabled={updating}
               className={cn(automationButton, "ml-auto")}
             >
               <Play className="h-3 w-3" />
@@ -552,15 +573,15 @@ export function MessageThread({
             <span>Bot can reply here</span>
             <span className="ml-auto">Pause bot:</span>
             <button
-              onClick={() => updateAutomation({ automation: "pause", hours: 24 })}
-              disabled={automationUpdating}
+              onClick={() => updateConversation({ automation: "pause", hours: 24 })}
+              disabled={updating}
               className={automationButton}
             >
               24 h
             </button>
             <button
-              onClick={() => updateAutomation({ automation: "pause" })}
-              disabled={automationUpdating}
+              onClick={() => updateConversation({ automation: "pause" })}
+              disabled={updating}
               className={automationButton}
             >
               Until I resume
@@ -580,8 +601,8 @@ export function MessageThread({
             )}
           </div>
           <button
-            onClick={() => updateAutomation({ needsHuman: false })}
-            disabled={automationUpdating}
+            onClick={() => updateConversation({ needsHuman: false })}
+            disabled={updating}
             className="shrink-0 rounded-md px-2 py-1 font-medium hover:bg-orange-100 disabled:opacity-50 dark:hover:bg-orange-900/40"
           >
             Mark as handled

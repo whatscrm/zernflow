@@ -56,6 +56,7 @@ export type NodeType =
   | "aiResponse"
   | "enrollSequence"
   | "askQuestion"
+  | "sendToCrm"
   /** Palette wrapper: the real type is in data.actionType (see normalizeNode). */
   | "action";
 
@@ -1002,6 +1003,82 @@ export interface Database {
             referencedColumns: ["id"];
           },
         ];
+      };
+      conversation_notes: {
+        Row: {
+          id: string;
+          workspace_id: string;
+          conversation_id: string;
+          author_id: string | null;
+          text: string;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          workspace_id: string;
+          conversation_id: string;
+          author_id: string;
+          text: string;
+          created_at?: string;
+        };
+        Update: { text?: string };
+        Relationships: [];
+      };
+      crm_links: {
+        Row: {
+          conversation_id: string;
+          workspace_id: string;
+          lead_id: string;
+          lead_url: string | null;
+          summarized_at: string;
+          created_at: string;
+        };
+        Insert: {
+          conversation_id: string;
+          workspace_id: string;
+          lead_id: string;
+          lead_url?: string | null;
+          summarized_at?: string;
+        };
+        Update: { lead_id?: string; lead_url?: string | null; summarized_at?: string };
+        Relationships: [
+          {
+            foreignKeyName: "crm_links_conversation_id_fkey";
+            columns: ["conversation_id"];
+            isOneToOne: true;
+            referencedRelation: "conversations";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      crm_outbox: {
+        Row: {
+          id: string;
+          workspace_id: string;
+          conversation_id: string;
+          type: "LEAD_SEND" | "CONVERSATION_SUMMARY" | "MARKETING_PREFERENCE";
+          payload: Json;
+          status: "pending" | "sent" | "failed";
+          attempts: number;
+          next_attempt_at: string;
+          last_error: string | null;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          workspace_id: string;
+          conversation_id: string;
+          type: "LEAD_SEND" | "CONVERSATION_SUMMARY" | "MARKETING_PREFERENCE";
+          payload?: Json;
+        };
+        Update: {
+          payload?: Json;
+          status?: "pending" | "sent" | "failed";
+          attempts?: number;
+          next_attempt_at?: string;
+          last_error?: string | null;
+        };
+        Relationships: [];
       };
       system_heartbeats: {
         Row: { name: string; last_run_at: string };

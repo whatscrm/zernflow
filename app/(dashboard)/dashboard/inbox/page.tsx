@@ -1,4 +1,5 @@
 import { getWorkspace } from "@/lib/workspace";
+import { loadTeamMembers } from "@/lib/team-members";
 import { PAGE_SIZE, type Conversation, type SavedReply } from "@/components/inbox/shared";
 import { InboxView } from "./inbox-view";
 
@@ -17,10 +18,10 @@ export default async function InboxPage({
   searchParams: Promise<{ conversation?: string | string[] }>;
 }) {
   const { conversation: requested } = await searchParams;
-  const { workspace, supabase } = await getWorkspace();
+  const { workspace, supabase, user } = await getWorkspace();
 
   // The first page matches the inbox's default filter (open conversations).
-  const [page, anyConversation, linked] = await Promise.all([
+  const [page, anyConversation, linked, members] = await Promise.all([
     supabase
       .from("conversations")
       .select("*, contacts(*)")
@@ -38,6 +39,7 @@ export default async function InboxPage({
           .eq("id", requested)
           .maybeSingle()
       : null,
+    loadTeamMembers(workspace.id),
   ]);
 
   return (
@@ -47,6 +49,8 @@ export default async function InboxPage({
       linkedConversation={(linked?.data as Conversation | null | undefined) ?? null}
       hasConversations={(anyConversation.data?.length ?? 0) > 0}
       workspaceId={workspace.id}
+      userId={user.id}
+      team={members.map((m) => ({ id: m.userId, name: m.name }))}
       savedReplies={savedReplies(workspace.saved_replies)}
     />
   );

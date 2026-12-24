@@ -7,6 +7,7 @@ import {
   Globe,
   ArrowRightLeft,
   UserCheck,
+  UserPlus,
   Bell,
   BellOff,
   Shuffle,
@@ -30,6 +31,7 @@ const actionConfig: Record<string, { icon: typeof Cog; label: string }> = {
   httpRequest: { icon: Globe, label: "HTTP Request" },
   goToFlow: { icon: ArrowRightLeft, label: "Go To Flow" },
   humanTakeover: { icon: UserCheck, label: "Human Takeover" },
+  sendToCrm: { icon: UserPlus, label: "Send to CRM" },
   subscribe: { icon: Bell, label: "Subscribe" },
   unsubscribe: { icon: BellOff, label: "Unsubscribe" },
   commentReply: { icon: MessageCircle, label: "Comment Reply" },
@@ -64,6 +66,8 @@ function getSummary(type: string, data: Record<string, any>): string | null {
       return data.sequenceId ? data.sequenceName || "Sequence selected" : null;
     case "humanTakeover":
       return data.message || "Hand off to agent";
+    case "sendToCrm":
+      return data.note || "Send contact as a lead";
     case "subscribe":
       return "Subscribe contact";
     case "unsubscribe":

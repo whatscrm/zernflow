@@ -3,8 +3,9 @@
 import { Search, MessageSquare, Loader2, Hand, BotOff } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { isAutomationPaused } from "@/lib/automation-state";
+import { teammateName } from "@/components/inbox/shared";
 import { PlatformIcon } from "@/components/platform-icon";
-import type { Conversation, InboxFilter } from "@/components/inbox/shared";
+import type { Conversation, InboxFilter, Teammate } from "@/components/inbox/shared";
 
 function formatTime(dateStr: string | null, now: number): string {
   if (!dateStr || !now) return "";
@@ -38,6 +39,7 @@ export function ConversationList({
   error,
   hasMore,
   onLoadMore,
+  team,
 }: {
   conversations: Conversation[];
   filter: InboxFilter;
@@ -49,6 +51,7 @@ export function ConversationList({
   error: string | null;
   hasMore: boolean;
   onLoadMore: () => void;
+  team: Teammate[];
 }) {
   return (
     <div className="flex h-full flex-col border-r border-border bg-background">
@@ -91,6 +94,22 @@ export function ConversationList({
             {status}
           </button>
         ))}
+      </div>
+
+      {/* Assignee filter */}
+      <div className="px-3 pb-2">
+        <select
+          value={filter.assignee}
+          onChange={(e) =>
+            onFilterChange({ assignee: e.target.value as InboxFilter["assignee"] })
+          }
+          aria-label="Whose chats"
+          className="w-full rounded-md border border-input bg-background px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-ring"
+        >
+          <option value="anyone">Everyone&apos;s chats</option>
+          <option value="me">My chats</option>
+          <option value="nobody">Not assigned</option>
+        </select>
       </div>
 
       {/* Attention filter */}
@@ -180,6 +199,14 @@ export function ConversationList({
                     {conversation.last_message_preview ?? "No messages yet"}
                   </p>
                   <span className="ml-2 flex flex-shrink-0 items-center gap-1">
+                  {conversation.assigned_to && (
+                    <span
+                      title={`Assigned to ${teammateName(team, conversation.assigned_to)}`}
+                      className="flex h-4.5 w-4.5 items-center justify-center rounded-full bg-muted text-[9px] font-semibold text-muted-foreground"
+                    >
+                      {teammateName(team, conversation.assigned_to)[0]?.toUpperCase()}
+                    </span>
+                  )}
                   {conversation.needs_human ? (
                     <Hand
                       className="h-3.5 w-3.5 text-orange-600"
